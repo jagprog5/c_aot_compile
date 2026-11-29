@@ -10,6 +10,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/time.h> // utimes
+#endif
 
 
 // the compiler under test, resolved once in main: C_AOT_TEST_COMPILER (a name
@@ -73,6 +76,26 @@ static int count_entries(const char* dir) {
   closedir(d);
 #endif
   return count;
+}
+
+// the base directory compiles use now (made if missing), found the way the
+// library finds it: so the tests expect what the library does, wherever that is
+static void library_base(char* base, size_t size) {
+  struct c_aot_compile_result r;
+  c_aot_result_init(&r);
+#ifdef _WIN32
+  bool ok = c_aot_base_dir(base, size, &r);
+#elif defined(C_AOT_SHM)
+  char root[PATH_MAX];
+  bool ok = c_aot_base_dir(c_aot_temp_root(true, "/dev/shm", root, sizeof(root)), base, size, &r);
+#else
+  char root[PATH_MAX];
+  bool ok = c_aot_base_dir(c_aot_temp_root(false, "/dev/shm", root, sizeof(root)), base, size, &r);
+#endif
+  if (!ok) {
+    fputs(r.value.error_msg ? r.value.error_msg : "out of memory\n", stderr);
+  }
+  assert(ok);
 }
 
 static void test_no_alias(void) {
@@ -189,14 +212,15 @@ static void test_memory_first_candidates_order(void) {
   assert(list[system_at].type == C_AOT_CANDIDATE_TCC_LIBRARY && strcmp(named(&list[system_at]), "/some/libtcc.so") == 0);
   assert(is_system_tcc_library(&list[system_at + 1]));
   bool cc_first_with = list[0].type == C_AOT_CANDIDATE_ENV && strcmp(named(&list[0]), "CC") == 0;
-#ifdef C_AOT_MEMORY_FILES
-  // memory files: the system compilers keep nothing on disk, so $CC and they
-  // come first, then the libtccs, then tcc as a program, last
+#ifdef C_AOT_SHM
+  // /dev/shm: the system compilers keep nothing on disk, so $CC and they come
+  // first, then the libtccs, then tcc as a program, last
   assert(cc_first_with);
   assert(system_at + 2 == with - 1);
   assert(is_tcc_program(&list[with - 1]));
 #else
-  // no memory files: libtcc keeps nothing on disk, so they come first, before $CC
+  // the compilers' own temp files are on disk: only libtcc keeps nothing
+  // there, so they come first, before $CC
   assert(!cc_first_with && system_at == 0);
 #ifdef __linux__
   // tcc as a program stays last on linux (its libraries may not load there)
@@ -621,23 +645,36 @@ static void test_large_and_empty_source(void) {
 }
 
 #ifndef _WIN32
-// what TMPDIR the compiler is started with. a compiler that records it and
-// then runs the real one
-static void test_compiler_gets_the_right_tmpdir(void) {
+// the TMPDIR the compiler is started with: a private directory of its own, in
+// the per-user base directory, removed with whatever the compiler left in it,
+// even when the compiler was killed before it could clean up (as gcc's driver
+// leaves its temp files). compilers that record their TMPDIR, litter it, then
+// run the real one or die
+static void test_compiler_gets_a_private_tmpdir(void) {
   char dir[] = "/tmp/c_aot_test_tmpdir_XXXXXX";
   assert(mkdtemp(dir));
-  char script[256], record[256];
-  snprintf(script, sizeof(script), "%s/cc.sh", dir);
+  char works[256], killed[256], record[256];
+  snprintf(works, sizeof(works), "%s/cc.sh", dir);
+  snprintf(killed, sizeof(killed), "%s/killed.sh", dir);
   snprintf(record, sizeof(record), "%s/record", dir);
-  FILE* f = fopen(script, "w");
-  assert(f);
-  fprintf(f, "#!/bin/sh\nprintf '%%s' \"$TMPDIR\" > %s\nexec cc \"$@\"\n", record);
-  fclose(f);
-  assert(chmod(script, 0755) == 0);
+  const char* litter = "printf '%%s' \"$TMPDIR\" > %s\n"
+                       "echo x > \"$TMPDIR/ccLEFT.o\"\nmkdir \"$TMPDIR/sub\"\necho x > \"$TMPDIR/sub/f\"\n";
+  const char* scripts[] = {works, killed};
+  const char* endings[] = {"exec cc \"$@\"\n", "kill -KILL $$\n"};
+  for (int i = 0; i < 2; ++i) {
+    FILE* f = fopen(scripts[i], "w");
+    assert(f);
+    fprintf(f, "#!/bin/sh\n");
+    fprintf(f, litter, record);
+    fputs(endings[i], f);
+    fclose(f);
+    assert(chmod(scripts[i], 0755) == 0);
+  }
 
   char* saved = getenv("TMPDIR") ? strdup(getenv("TMPDIR")) : NULL;
-  struct c_aot_candidate list[] = {c_aot_candidate_executable(script, NULL)};
+  struct c_aot_candidate list[] = {c_aot_candidate_executable(works, NULL)};
   const char* src = "C_AOT_EXPORT int f(void){return 1;}";
+  const char* no_args[] = {NULL};
   char seen[512];
 
   for (int caller_sets_it = 0; caller_sets_it <= 1; ++caller_sets_it) {
@@ -646,31 +683,40 @@ static void test_compiler_gets_the_right_tmpdir(void) {
     } else {
       unsetenv("TMPDIR");
     }
-    struct c_aot_resolve_result resolved = c_aot_compiler_resolve(list, 1);
-    assert(resolved.type == C_AOT_RESOLVE_OK);
-    struct c_aot_compile_result r = c_aot_compile(&resolved.value.compiler, src, strlen(src));
-    assert(r.type == C_AOT_COMPILE_OK);
-    c_aot_compile_result_destroy(&r);
-    c_aot_resolve_result_destroy(&resolved);
+    // where the base directory goes: TMPDIR, or /tmp; with C_AOT_USE_SHM,
+    // /dev/shm (if usable), whatever the caller set
+    char base[PATH_MAX], expected[PATH_MAX + 2];
+    library_base(base, sizeof(base));
+    snprintf(expected, sizeof(expected), "%s/", base);
 
-    FILE* in = fopen(record, "r");
-    assert(in);
-    size_t n = fread(seen, 1, sizeof(seen) - 1, in);
-    fclose(in);
-    seen[n] = '\0';
+    for (int die = 0; die <= 1; ++die) {
+      struct c_aot_compile_result r;
+      struct c_aot_resolve_result resolved;
+      if (die) {
+        r = c_aot_compile_exec(src, strlen(src), killed, no_args);
+        assert(r.type == C_AOT_COMPILE_ERR);
+        assert(strstr(r.value.error_msg, "killed by signal 9"));
+      } else {
+        resolved = c_aot_compiler_resolve(list, 1);
+        assert(resolved.type == C_AOT_RESOLVE_OK);
+        r = c_aot_compile(&resolved.value.compiler, src, strlen(src));
+        assert(r.type == C_AOT_COMPILE_OK);
+      }
 
-#ifdef C_AOT_MEMORY_FILES
-    // a memory file system, if there is one, whatever the caller set
-    struct stat st;
-    bool shm = stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode) && access("/dev/shm", W_OK | X_OK) == 0;
-    assert(strcmp(seen, shm ? "/dev/shm" : (caller_sets_it ? dir : "")) == 0);
-#else
-    // the private directory, under the caller's TMPDIR (or /tmp)
-    const char* base = caller_sets_it ? dir : "/tmp";
-    char expected[512];
-    snprintf(expected, sizeof(expected), "%s/c_aot_compile.", base);
-    assert(strncmp(seen, expected, strlen(expected)) == 0);
-#endif
+      FILE* in = fopen(record, "r");
+      assert(in);
+      size_t n = fread(seen, 1, sizeof(seen) - 1, in);
+      fclose(in);
+      seen[n] = '\0';
+      assert(strncmp(seen, expected, strlen(expected)) == 0);
+      // gone, litter and all, as soon as the compile returns (even while
+      // the library is loaded)
+      struct stat st;
+      assert(stat(seen, &st) == -1 && errno == ENOENT);
+
+      c_aot_compile_result_destroy(&r);
+      if (!die) c_aot_resolve_result_destroy(&resolved);
+    }
   }
 
   if (saved) {
@@ -679,20 +725,234 @@ static void test_compiler_gets_the_right_tmpdir(void) {
   } else {
     unsetenv("TMPDIR");
   }
-  unlink(script);
+  unlink(works);
+  unlink(killed);
   unlink(record);
+  char base[512];
+  snprintf(base, sizeof(base), "%s/" C_AOT_TEMP_NAME "-%lu", dir, (unsigned long)geteuid());
+  rmdir(base); // unless C_AOT_USE_SHM put it in /dev/shm, the base directory was made in dir
   rmdir(dir);
+}
+
+// the base directory goes under TMPDIR (or /tmp), and in /dev/shm only when
+// asked to (C_AOT_USE_SHM) and it is usable (aws lambda has none)
+static void test_temp_root(void) {
+  char buf[PATH_MAX];
+  char* saved = getenv("TMPDIR") ? strdup(getenv("TMPDIR")) : NULL;
+  const char* missing = "/c_aot_test_no_such_shm";
+  assert(setenv("TMPDIR", "/c_aot_test_tmpdir", 1) == 0);
+  assert(strcmp(c_aot_temp_root(true, missing, buf, sizeof(buf)), "/c_aot_test_tmpdir") == 0);
+  assert(strcmp(c_aot_temp_root(false, missing, buf, sizeof(buf)), "/c_aot_test_tmpdir") == 0);
+  if (c_aot_is_writable_dir("/dev/shm")) {
+    assert(strcmp(c_aot_temp_root(true, "/dev/shm", buf, sizeof(buf)), "/dev/shm") == 0);
+    assert(strcmp(c_aot_temp_root(false, "/dev/shm", buf, sizeof(buf)), "/c_aot_test_tmpdir") == 0);
+  }
+  unsetenv("TMPDIR");
+  // unset: the system's temp directory, as rust's std::env::temp_dir() finds it
+  const char* fallback = c_aot_temp_root(true, missing, buf, sizeof(buf));
+#if defined(__APPLE__)
+  assert(fallback[0] == '/'); // the per-user temp directory
+#elif defined(__ANDROID__)
+  assert(strcmp(fallback, "/data/local/tmp") == 0);
+#else
+  assert(strcmp(fallback, "/tmp") == 0);
+#endif
+  // an empty TMPDIR counts as unset
+  char kept[PATH_MAX];
+  snprintf(kept, sizeof(kept), "%s", fallback);
+  assert(setenv("TMPDIR", "", 1) == 0);
+  char other[PATH_MAX];
+  assert(strcmp(c_aot_temp_root(false, missing, other, sizeof(other)), kept) == 0);
+  if (saved) {
+    setenv("TMPDIR", saved, 1);
+    free(saved);
+  } else {
+    unsetenv("TMPDIR");
+  }
+}
+
+// the base directory must be a real directory, owned by this user and
+// private to it: anything else fails compiling, rather than work elsewhere
+static void test_base_dir_must_be_private(void) {
+  char root[] = "/tmp/c_aot_test_base_XXXXXX";
+  assert(mkdtemp(root));
+  char base[512], other[512];
+  snprintf(other, sizeof(other), "%s/other", root);
+  assert(mkdir(other, 0700) == 0);
+  struct c_aot_compile_result r;
+  c_aot_result_init(&r);
+
+  // made when missing, 0700
+  assert(c_aot_base_dir(root, base, sizeof(base), &r));
+  struct stat st;
+  assert(lstat(base, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+  // and fine when it exists
+  assert(c_aot_base_dir(root, base, sizeof(base), &r));
+
+  // open to others
+  assert(chmod(base, 0755) == 0);
+  assert(!c_aot_base_dir(root, base, sizeof(base), &r));
+  assert(r.type == C_AOT_COMPILE_ERR && strstr(r.value.error_msg, "private"));
+  c_aot_compile_result_destroy(&r);
+  assert(rmdir(base) == 0);
+
+  // a link (to a private directory, even)
+  assert(symlink(other, base) == 0);
+  assert(!c_aot_base_dir(root, base, sizeof(base), &r));
+  assert(r.type == C_AOT_COMPILE_ERR && strstr(r.value.error_msg, "not a link"));
+  c_aot_compile_result_destroy(&r);
+  assert(unlink(base) == 0);
+
+  // a file
+  FILE* f = fopen(base, "w");
+  assert(f);
+  fclose(f);
+  assert(!c_aot_base_dir(root, base, sizeof(base), &r));
+  c_aot_compile_result_destroy(&r);
+  assert(unlink(base) == 0);
+
+  rmdir(other);
+  rmdir(root);
 }
 #endif
 
-static void test_temp_dir_cleanup(void) {
-  // use a private base directory, so the entries can be counted
+// the sweep removes the private directories older than the leftover age (14
+// days by default), and nothing else: not a younger one (it may be in use),
+// and not a file or a link
 #ifdef _WIN32
-  char base[MAX_PATH];
-  DWORD n = GetTempPathA(sizeof(base), base);
-  assert(n > 0 && n < sizeof(base));
+// now, as c_aot_dir_time counts: seconds since 1601
+static int64_t now_seconds(void) {
+  FILETIME now;
+  GetSystemTimeAsFileTime(&now);
+  return (int64_t)((((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime) / 10000000u);
+}
+// sets path's (a directory's) timestamp to age seconds ago
+static void set_age(const char* path, int64_t age) {
+  HANDLE h = CreateFileA(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  assert(h != INVALID_HANDLE_VALUE);
+  uint64_t t = (uint64_t)(now_seconds() - age) * 10000000u;
+  FILETIME when = {(DWORD)t, (DWORD)(t >> 32)};
+  assert(SetFileTime(h, NULL, NULL, &when));
+  CloseHandle(h);
+}
+static void make_dir(const char* path) { assert(CreateDirectoryA(path, NULL)); }
+static bool exists(const char* path) { return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES; }
+#else
+static int64_t now_seconds(void) { return (int64_t)time(NULL); }
+static void set_age(const char* path, int64_t age) {
+  struct timeval times[2];
+  times[0].tv_sec = times[1].tv_sec = (time_t)(now_seconds() - age);
+  times[0].tv_usec = times[1].tv_usec = 0;
+  assert(utimes(path, times) == 0);
+}
+static void make_dir(const char* path) { assert(mkdir(path, 0700) == 0); }
+static bool exists(const char* path) {
+  struct stat st;
+  return lstat(path, &st) == 0;
+}
+#endif
+
+static void make_file(const char* path) {
+  FILE* f = fopen(path, "w");
+  assert(f);
+  fclose(f);
+}
+
+static void test_sweep(void) {
+#ifdef _WIN32
+  char temp[MAX_PATH];
+  DWORD n = GetTempPathA(sizeof(temp), temp);
+  assert(n > 0 && n < sizeof(temp));
+  char base[MAX_PATH + 64];
+  snprintf(base, sizeof(base), "%sc_aot_test_sweep_%lu", temp, (unsigned long)GetCurrentProcessId());
+  make_dir(base);
+  const char sep = '\\';
+#else
+  char base[] = "/tmp/c_aot_test_sweep_XXXXXX";
+  assert(mkdtemp(base));
+  const char sep = '/';
+#endif
+  // ages around the leftover age (14 days by default)
+  const int64_t max_age = c_aot_leftover_max_age;
+  // each sized from what it's built on: gcc checks that nothing can be cut short
+  enum { name_size = sizeof(base) + 8 };
+  char old[name_size], future[name_size], fresh[name_size], young[name_size], file[name_size];
+  char old_file[sizeof(old) + 4], old_sub[sizeof(old) + 4], old_sub_file[sizeof(old_sub) + 4];
+  snprintf(old, sizeof(old), "%s%cold", base, sep);
+  snprintf(old_file, sizeof(old_file), "%s%cf", old, sep);
+  snprintf(old_sub, sizeof(old_sub), "%s%csub", old, sep);
+  snprintf(old_sub_file, sizeof(old_sub_file), "%s%cf", old_sub, sep);
+  snprintf(future, sizeof(future), "%s%cfuture", base, sep);
+  snprintf(fresh, sizeof(fresh), "%s%cfresh", base, sep);
+  snprintf(young, sizeof(young), "%s%cyoung", base, sep);
+  snprintf(file, sizeof(file), "%s%cfile", base, sep);
+
+  // a dead process's: past the leftover age, with a file and a directory in
+  // it (aged last, since adding them touches it)
+  make_dir(old);
+  make_dir(old_sub);
+  make_file(old_file);
+  make_file(old_sub_file);
+  set_age(old, max_age + 3600);
+  // that far ahead (a clock that jumped back): gone too, so it can't stay forever
+  make_dir(future);
+  set_age(future, -(max_age + 3600));
+  // just made, and not quite the leftover age: maybe in use, so kept
+  make_dir(fresh);
+  make_dir(young);
+  set_age(young, max_age - 3600);
+  // not a directory: kept
+  make_file(file);
+#ifndef _WIN32
+  // a link to an old directory outside, with a file in it: neither may go
+  char outside[] = "/tmp/c_aot_test_outside_XXXXXX";
+  assert(mkdtemp(outside));
+  char outside_file[512], link[512];
+  snprintf(outside_file, sizeof(outside_file), "%s/keep", outside);
+  snprintf(link, sizeof(link), "%s/link", base);
+  make_file(outside_file);
+  set_age(outside, max_age + 3600);
+  assert(symlink(outside, link) == 0);
+#endif
+
+  c_aot_sweep(base, now_seconds());
+  assert(!exists(old));
+  assert(!exists(future));
+  assert(exists(fresh));
+  assert(exists(young));
+  assert(exists(file));
+#ifndef _WIN32
+  assert(exists(link) && exists(outside_file));
+  unlink(link);
+  unlink(outside_file);
+  rmdir(outside);
+#endif
+
+  // a shorter leftover age takes the young one too
+  c_aot_set_leftover_max_age(max_age - 7200);
+  c_aot_sweep(base, now_seconds());
+  c_aot_set_leftover_max_age(max_age);
+  assert(!exists(young));
+  assert(exists(fresh));
+#ifdef _WIN32
+  DeleteFileA(file);
+  RemoveDirectoryA(fresh);
+  RemoveDirectoryA(base);
+#else
+  unlink(file);
+  rmdir(fresh);
+  rmdir(base);
+#endif
+}
+
+static void test_temp_dir_cleanup(void) {
+  // a private TMPDIR (TMP), so the entries can be counted
+#ifdef _WIN32
+  char temp[MAX_PATH];
+  DWORD n = GetTempPathA(sizeof(temp), temp);
+  assert(n > 0 && n < sizeof(temp));
   char dir[MAX_PATH + 64];
-  snprintf(dir, sizeof(dir), "%sc_aot_test_%lu", base, (unsigned long)GetCurrentProcessId());
+  snprintf(dir, sizeof(dir), "%sc_aot_test_%lu", temp, (unsigned long)GetCurrentProcessId());
   assert(CreateDirectoryA(dir, NULL));
   assert(SetEnvironmentVariableA("TMP", dir));
 #else
@@ -700,27 +960,87 @@ static void test_temp_dir_cleanup(void) {
   assert(mkdtemp(dir));
   assert(setenv("TMPDIR", dir, 1) == 0);
 #endif
+  char base[1024];
+  library_base(base, sizeof(base));
+  // where the base directory is in TMPDIR (TMP), only it is there, which
+  // stays, and holds nothing between compiles. with C_AOT_USE_SHM it is
+  // usually elsewhere (/dev/shm), and nothing goes in TMPDIR at all
+  bool base_in_dir = strncmp(base, dir, strlen(dir)) == 0;
+#define C_AOT_TEST_LEFT(dir_entries, base_entries) \
+  assert(base_in_dir ? count_entries(dir) == (dir_entries) && count_entries(base) == (base_entries) : count_entries(dir) == 0)
 
   // a failed compile leaves nothing behind
   struct c_aot_compile_result bad = compile("int f(void){ syntax error }");
   assert(bad.type == C_AOT_COMPILE_ERR);
   c_aot_compile_result_destroy(&bad);
-  assert(count_entries(dir) == 0);
+  C_AOT_TEST_LEFT(1, 0);
 
-  // a successful one leaves nothing once destroyed (on posix, not even while loaded)
+  // a successful one leaves nothing once destroyed. while it's loaded: on
+  // unix nothing either; on windows its private directory, which holds the
+  // library (a loaded dll can't be deleted)
   struct c_aot_compile_result ok = compile("C_AOT_EXPORT int f(void){return 1;}");
   assert(ok.type == C_AOT_COMPILE_OK);
-#ifndef _WIN32
-  assert(count_entries(dir) == 0);
-#endif
-  c_aot_compile_result_destroy(&ok);
-  assert(count_entries(dir) == 0);
-
 #ifdef _WIN32
+  C_AOT_TEST_LEFT(1, 1);
+  {
+    // and it holds only the library
+    char pattern[sizeof(base) + 2]; // base + "\\*"
+    snprintf(pattern, sizeof(pattern), "%s\\*", base);
+    WIN32_FIND_DATAA entry;
+    HANDLE find = FindFirstFileA(pattern, &entry);
+    assert(find != INVALID_HANDLE_VALUE);
+    char private_dir[sizeof(base) + MAX_PATH + 2] = "";
+    do {
+      if (strcmp(entry.cFileName, ".") != 0 && strcmp(entry.cFileName, "..") != 0) {
+        snprintf(private_dir, sizeof(private_dir), "%s\\%s", base, entry.cFileName);
+      }
+    } while (FindNextFileA(find, &entry));
+    FindClose(find);
+    assert(private_dir[0]);
+    char lib[sizeof(private_dir) + 16];
+    snprintf(lib, sizeof(lib), "%s\\lib.dll", private_dir);
+    assert(count_entries(private_dir) == 1 && exists(lib));
+    // a library loaded for longer than the leftover age: a sweep would take
+    // its directory for a leftover, but windows won't delete a loaded dll, so
+    // that fails, and both stay, and the library still works
+    set_age(private_dir, c_aot_leftover_max_age + 3600);
+    c_aot_sweep(base, now_seconds());
+    assert(exists(private_dir) && exists(lib));
+  }
+#else
+  C_AOT_TEST_LEFT(1, 0);
+#endif
+  assert(call_f(&ok) == 1);
+  c_aot_compile_result_destroy(&ok);
+  C_AOT_TEST_LEFT(1, 0);
+#undef C_AOT_TEST_LEFT
+
+  // only a base directory made in dir is this test's to remove: elsewhere
+  // (/dev/shm) it is the real one, shared with other processes
+#ifdef _WIN32
+  if (base_in_dir) RemoveDirectoryA(base);
   RemoveDirectoryA(dir);
 #else
+  if (base_in_dir) rmdir(base);
   rmdir(dir);
 #endif
+}
+
+// a leftover of a dead process in the real base directory, past the leftover
+// age, for the first compile's sweep to remove (its path into path)
+static void plant_leftover(char* path, size_t size) {
+  char base[512];
+  library_base(base, sizeof(base));
+#ifdef _WIN32
+  snprintf(path, size, "%s\\c_aot_test_leftover_%lu", base, (unsigned long)GetCurrentProcessId());
+#else
+  snprintf(path, size, "%s/c_aot_test_leftover_%lu", base, (unsigned long)getpid());
+#endif
+  make_dir(path);
+  char file[640 + 16]; // path (the caller's 640 bytes) + "/ccLEFT.o"
+  snprintf(file, sizeof(file), "%s%cccLEFT.o", path, path[0] == '/' ? '/' : '\\');
+  make_file(file);
+  set_age(path, c_aot_leftover_max_age + 3600); // past the leftover age
 }
 
 int main(void) {
@@ -735,12 +1055,16 @@ int main(void) {
   for (size_t i = 0; i < count; ++i) {
     if (preset[i].type != C_AOT_CANDIDATE_TCC_LIBRARY) list[listed++] = preset[i];
   }
+  // the first compile by a compiler program (resolving's test compile) sweeps
+  char leftover[640];
+  plant_leftover(leftover, sizeof(leftover));
   g_resolved = c_aot_compiler_resolve(list, listed);
   if (g_resolved.type == C_AOT_RESOLVE_ERR) {
     fputs(g_resolved.value.error_msg ? g_resolved.value.error_msg : "?", stderr);
   }
   assert(g_resolved.type == C_AOT_RESOLVE_OK);
   g_compiler = &g_resolved.value.compiler;
+  assert(!exists(leftover));
   assert(g_compiler->type == C_AOT_COMPILER_EXECUTABLE);
   printf("compiler: %s\n", g_compiler->value.executable.path);
 
@@ -766,8 +1090,11 @@ int main(void) {
   test_extra_args();
   test_large_and_empty_source();
 #ifndef _WIN32
-  test_compiler_gets_the_right_tmpdir();
+  test_compiler_gets_a_private_tmpdir();
+  test_base_dir_must_be_private();
+  test_temp_root();
 #endif
+  test_sweep();
   test_temp_dir_cleanup(); // last: it changes the temp directory
   c_aot_resolve_result_destroy(&g_resolved);
   puts("ok");

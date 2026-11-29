@@ -40,13 +40,16 @@ jobs:
           cc -Wall -Wextra -Werror tests/test.c -I. -ldl -lpthread -o c_aot_test
           ./c_aot_test
 
-      - name: C tests, temp directory route (linux, macos)
+      - name: C tests, other settings (linux, macos)
         if: runner.os != 'Windows'
         working-directory: c
-        # linux uses memory files by default; this is the route every other system takes
+        # linux hands the compiler memory files by default (files are the route
+        # every other system takes), and keeps the base directory out of /dev/shm
         run: |
-          cc -Wall -Wextra -Werror -DC_AOT_NO_MEMORY_FILES tests/test.c -I. -ldl -lpthread -o c_aot_test_disk
-          ./c_aot_test_disk
+          cc -Wall -Wextra -Werror -DC_AOT_NO_MEMORY_FILES tests/test.c -I. -ldl -lpthread -o c_aot_test_files
+          ./c_aot_test_files
+          cc -Wall -Wextra -Werror -DC_AOT_USE_SHM tests/test.c -I. -ldl -lpthread -o c_aot_test_shm
+          ./c_aot_test_shm
 
       - name: C example (linux, macos)
         if: runner.os != 'Windows'
@@ -76,9 +79,11 @@ jobs:
         working-directory: rust
         run: cargo test --all-targets
 
-      - name: Rust tests, temp directory route
+      - name: Rust tests, other settings
         working-directory: rust
-        run: cargo test --all-targets --features no_memory_files
+        run: |
+          cargo test --all-targets --features no_memory_files
+          cargo test --all-targets --features use_shm
 
       - name: Rust doc tests and example
         working-directory: rust

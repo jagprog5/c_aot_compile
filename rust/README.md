@@ -1,7 +1,8 @@
 # c_aot_compile (Rust)
 
-Compile C at run time and call it, from Rust. Linux, macOS and Windows. What it's for, the presets and the
-requirements are in the [top-level README](../README.md). The API docs are in `src/lib.rs` (`cargo doc --open`).
+Compile C at run time and call it, from Rust. Linux, macOS and Windows. What it's for, the presets, the
+requirements and what happens to temporary files are in the [top-level README](../README.md). The API docs are in
+`src/lib.rs` (`cargo doc --open`).
 
 ```toml
 [dependencies]
@@ -143,4 +144,6 @@ These environment variables select what the tests use:
 - `C_AOT_TEST_TCC_PROGRAM`: the path of an installed `tcc` program. This tests tcc as a compiler program on Linux. On
   glibc 2.41 and later it needs a tcc from `mob@772dc70d` on, such as the one the C demo builds.
 
-The `no_memory_files` feature makes Linux use a temporary directory, as other systems do, to test that route.
+Two Linux features change where a compile's files are: `no_memory_files` hands the compiler the source and library as
+files, as other systems do, rather than memory files; `use_shm` puts the compiler's own temp files in `/dev/shm`
+(memory) rather than under `TMPDIR`.

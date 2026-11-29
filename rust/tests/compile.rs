@@ -298,15 +298,16 @@ fn memory_first_candidates_order() {
     assert_eq!(with.len(), none.len() + 1);
     assert_eq!((&with[at], &with[at + 1]), (&tcc, &system));
 
-    if cfg!(all(target_os = "linux", not(feature = "no_memory_files"))) {
-        // memory files: the system compilers keep nothing on disk, so $CC and
-        // they come first, then the libtccs, then tcc as a program, last
+    if cfg!(all(target_os = "linux", feature = "use_shm")) {
+        // /dev/shm: the system compilers keep nothing on disk, so $CC and they
+        // come first, then the libtccs, then tcc as a program, last
         assert_eq!(none[0], cc);
         assert_eq!(with[0], cc);
         assert_eq!(at + 2, with.len() - 1);
         assert_eq!(with.last(), Some(&tcc_program));
     } else {
-        // no memory files: libtcc keeps nothing on disk, so they come first, before $CC
+        // the compilers' own temp files are on disk: only libtcc keeps nothing
+        // there, so they come first, before $CC
         assert_eq!(at, 0);
         if on_linux {
             // tcc as a program stays last on Linux (its libraries may not load there)

@@ -66,17 +66,21 @@
 //! Design of the executable backend (mirrors the C header):
 //! - the source is a file given to the compiler as stdin (no pipe to feed, so
 //!   no deadlock or `SIGPIPE` handling);
-//! - the compiler writes the library to a file, and [`Library`] keeps that
-//!   file open while loaded, so its inode can't be reused;
+//! - the compiler writes the library to a file. On Unix, [`Library`] keeps
+//!   that file open while loaded, so its inode can't be reused;
 //! - the name the library is loaded by is always unique (`dlopen` /
 //!   `LoadLibrary` return an already loaded library for a repeated name);
-//! - where the files are depends on the system, see below. Without memory
-//!   files, each compile gets a fresh private (`0700`) directory under
-//!   [`std::env::temp_dir`], removed (with everything in it) before
-//!   [`Compiler::compile`] returns, whether it succeeded or not (on Windows the
-//!   directory inherits its parent's permissions, and is removed when the
-//!   [`Library`] drops, because a loaded dll can't be deleted), and the source
-//!   is unlinked right away;
+//! - each compile gets a fresh private directory, which is the compiler's
+//!   `TMPDIR` (Windows: `TMP`, `TEMP` and `TMPDIR`), so what the compiler
+//!   writes itself while it works (gcc's driver makes intermediate files even
+//!   with `-pipe`) goes there too. It is removed with everything in it before
+//!   [`Compiler::compile`] returns, whether it succeeded or not (Windows: when
+//!   the [`Library`] drops, since a loaded dll can't be deleted). Setting these
+//!   variables is the only change to the compiler's environment;
+//! - the private directories are in one base directory per user, see below.
+//!   If the process dies during a compile, its private directory is left
+//!   there, and a later process's first compile removes it once it is old
+//!   enough (14 days by default, see [`set_leftover_max_age`]);
 //! - everything is spawned through `std::process::Command`, so there is no
 //!   `fork` + custom code in a possibly threaded process.
 //!
@@ -94,21 +98,28 @@
 //!   in the library and corrupt it (resolving then fails with "invalid ELF
 //!   header"). Compilers don't, and their diagnostics go to stderr. A wrapper
 //!   that does can redirect its own output to stderr, or use the
-//!   `no_memory_files` feature. Without `memfd_create` or `/dev/fd`, or with the
-//!   `no_memory_files` feature, the next case applies.
-//! - **macOS, other Unix, Windows:** there is no memory file a compiler can
-//!   open by path, so each compile uses the private temp directory described
-//!   above. To keep those files in memory anyway, point `TMPDIR` at a memory
-//!   file system.
-//! - **Everywhere:** what a compiler writes itself while it works (gcc leaves
-//!   intermediate files in `TMPDIR` even with `-pipe`) goes where its `TMPDIR`
-//!   says, and this crate sets the compiler's `TMPDIR` (Unix; not Windows):
-//!   with a temp directory, to that private directory, so those files are
-//!   contained and removed with it; with memory files, to `/dev/shm` if it is
-//!   a writable directory, even if your `TMPDIR` is set (if `/dev/shm` isn't
-//!   usable, yours is left as it is). This is the only change to the
-//!   compiler's environment. (Enable the `no_memory_files` feature to have
-//!   everything under your `TMPDIR` instead.)
+//!   `no_memory_files` feature. Memory files are required: without
+//!   `memfd_create` or `/dev/fd`, compiling fails, and resolving moves on to
+//!   the next candidate. The `no_memory_files` feature has them as files in
+//!   the private directory, as everywhere else. The compiler's own temp files
+//!   are files on disk either way, unless the `use_shm` feature puts the base
+//!   directory in `/dev/shm` (see below).
+//! - **macOS, other Unix, Windows, and Linux with the `no_memory_files`
+//!   feature:** the source and the library are files in the private
+//!   directory. There is no memory file a compiler can open by path. To keep
+//!   the files in memory anyway, point `TMPDIR` at a memory file system (or,
+//!   on Linux, use the `use_shm` feature).
+//! - **The base directory:** `<tmp>/4273fd1d-78b1-4674-9608-17e5409d0bba-<uid>`
+//!   (mode `0700`), where `<tmp>` is `TMPDIR` (or `/tmp`), or `/dev/shm` with
+//!   the `use_shm` feature (Linux, if it is a writable directory; see the
+//!   caution about memory in the source), and `<uid>` is the user's numeric
+//!   user id (`id -u`), so each user has one of their own;
+//!   `%TEMP%\4273fd1d-78b1-4674-9608-17e5409d0bba-<SID>` on Windows, where
+//!   `<SID>` is the user's security id, and the directory is made accessible
+//!   to that user only. It must be a real directory owned by this user (on
+//!   Unix also private to it), or compiling fails. See the "temporary
+//!   directories" comment in the source for why there is a sweep, and how it
+//!   decides what is a leftover.
 //!
 //! Between the compiler exiting and the load, a process running as the same
 //! user could modify a library on disk. A memory file has no path to open by.
@@ -116,16 +127,23 @@
 //! # Security
 //! This is a JIT: an avenue for arbitrary code execution. The source and the
 //! compiler must be trusted. Also:
-//! - the environment is passed to the compiler as it is, except `TMPDIR` on
-//!   Unix (see above). `GCC_EXEC_PREFIX`, `COMPILER_PATH`, `CPATH`,
-//!   `LIBRARY_PATH`, `LD_PRELOAD`, ... change what it runs or includes. Resolving reads `PATH` and any [`Candidate::Env`]
-//!   you give it (both presets have `CC`);
+//! - the environment is passed to the compiler as it is, except `TMPDIR`
+//!   (Windows: `TMP`, `TEMP` and `TMPDIR`), see above. `GCC_EXEC_PREFIX`,
+//!   `COMPILER_PATH`, `CPATH`, `LIBRARY_PATH`, `LD_PRELOAD`, ... change what it
+//!   runs or includes. Resolving reads `PATH` and any [`Candidate::Env`] you
+//!   give it (both presets have `CC`);
 //! - a [`Candidate::Executable`] without a directory separator is looked up in `PATH`;
 //!   prefer a path;
 //! - compiler diagnostics are returned in [`Error`]; with outside-influenced
 //!   source, `#include "/secret"` can leak file fragments through them;
 //! - between the compiler exiting and `dlopen`, a process running as the same
-//!   user could modify the library file.
+//!   user could modify the library file;
+//! - the source and the compiled code are not hidden from the user running the
+//!   program: on Windows the source is a file while the compiler runs and the
+//!   library a file while it is loaded (macOS, `no_memory_files`: both during
+//!   the compile), readable by that user and by administrators. Memory files
+//!   can be opened through `/proc`, and loaded code read from memory. Don't
+//!   use this to keep C code secret from whoever runs it.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::fmt;
@@ -191,12 +209,14 @@ enum Repr {
     /// Compiled by an executable: a shared library, loaded.
     Loaded {
         handle: NonNull<c_void>,
-        // The (already deleted) library file. Closed only after unloading (drop
-        // body runs before fields drop), so its inode isn't reused while loaded.
-        // On Windows it's opened delete-on-close, so closing it deletes it.
-        _code: File,
-        // Windows only: the directory holding the library, removed after the file
-        // is closed (so declared after it). Unix removes it before `compile` returns.
+        // The library file. Closed only after unloading (drop body runs before
+        // fields drop): on Unix (already deleted) so its inode isn't reused
+        // while loaded; on Windows it is delete-on-close, so closing it
+        // deletes the dll, and usually the process ending does too (see
+        // `sys::open_library_file`).
+        _file: File,
+        // Windows: the private directory holding the library, which can't be
+        // deleted while loaded. Removed after unloading, and after `_file`.
         _dir: Option<TempDir>,
     },
     /// Compiled in memory by tcc.
@@ -272,16 +292,188 @@ impl fmt::Debug for Library {
     }
 }
 
-/// A fresh private directory, removed with its contents on drop.
-struct TempDir(PathBuf);
+// ======================== temporary directories ========================
+//
+// A compile by a compiler program works in a private directory of its own:
+// the compiler's TMPDIR (Windows: TMP, TEMP and TMPDIR), which also holds the
+// source and the library where those aren't memory files. The compile removes
+// it, with everything in it, before it returns (Windows: once the library is
+// unloaded, since a loaded dll can't be deleted). Best effort: only the
+// compiler itself is waited for, so if it is killed while one of its helpers
+// (cc1, as, ld) runs on, what that writes afterwards is left to the sweep.
+//
+// Why there is a sweep as well: if this process dies while a private
+// directory exists (it is killed, it crashes, the machine loses power, or it
+// returns from main while another thread compiles), nothing removes that
+// directory, and it stays with whatever the compiler wrote into it. This
+// process can't prevent that: no code runs after SIGKILL or a crash, and the
+// compiler makes its files itself, by name, so they can't be made to vanish
+// with the process. Nor does the system clean up reliably (Windows doesn't
+// clean %TEMP% at all by default). So the cleanup has to happen later, in a
+// process that is alive: once per process, at its first compile by a compiler
+// program, the sweep removes the private directories that are older than the
+// leftover age (14 days by default, see `set_leftover_max_age`). It only ever
+// looks inside the base directory below, which holds nothing but this crate's
+// private directories.
+//
+// How old means dead: no compile takes anywhere near 14 days, so a private
+// directory that old has no live owner. Age is the directory's timestamp,
+// compared with that of the private directory this process just made (one
+// clock, the file system's), either way: a directory dated far in the future
+// (the clock jumped back since) is removed too, so that it can't stay
+// forever. A timestamp that can't be read keeps the directory. What can go
+// wrong, rarely, with a spurious compile error as the result: a compile
+// paused for longer than the leftover age (a stopped process, a debugger, a
+// machine asleep) or a clock that jumps ahead by that much mid-compile. On
+// Windows, a library loaded for longer than that is safe all the same: its
+// directory holds only the dll, which Windows won't delete while it is
+// loaded, so the sweep's attempt fails and leaves it be.
+//
+// The leftover age is set per process, but the base directory is shared by
+// every program of this user, and by every version of this crate and of the C
+// header: different programs, or different versions, may well use different
+// leftover ages, and the shortest one in use wins. That is intended: no
+// compile comes near any sensible leftover age, so it only matters if a
+// program sets a very short one, which can then remove another program's long
+// compile.
+//
+// Caution, with the use_shm feature: /dev/shm is memory. A leftover there
+// takes memory for up to the leftover age (or until reboot), so a program that
+// crashes during compiles again and again, say a system service restarted in
+// a loop, can fill memory with them. That is unlikely (it takes a crash during
+// a compile each time), but consider a shorter leftover age, or leaving
+// /dev/shm off, for such a program.
+//
+// The base directory's name is predictable, so another user on the same
+// machine can make it first. Compiling then fails until it is removed: a
+// compile never writes into a directory someone else controls.
+//
+// The base directory, one per user, is made when first needed and never
+// removed: <tmp>/<NAME>-<uid> (Unix, mode 0700, where <tmp> is TMPDIR or
+// /tmp, or /dev/shm with the use_shm feature if it is usable, and <uid> is
+// the user's numeric user id, so each user has one of their own), or
+// %TEMP%\<NAME>-<SID> (Windows: the user's security id, and made accessible
+// to that user only, in case TMP / TEMP is a shared directory). If it isn't a
+// real directory owned by this user (Unix: and private), compiling fails
+// rather than work somewhere else.
+mod temp {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::SystemTime;
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        // best effort. a loaded library stays mapped (and its file open), so
-        // removing its file is fine on unix. on windows the file is deleted
-        // when its handle closes, which is before this runs
-        let _ = fs::remove_dir_all(&self.0);
+    /// The base directory's name (Unix: followed by `-<uid>`). A fixed random
+    /// uuid, so that nothing else ever uses it. Never change it: every version
+    /// of this crate, and of the C header (which uses the same name), must
+    /// agree on it, so that each one's sweep sees the others' leftovers.
+    pub const NAME: &str = "4273fd1d-78b1-4674-9608-17e5409d0bba";
+
+    /// Whether the base directory is in /dev/shm (the use_shm feature).
+    pub const USE_SHM: bool = cfg!(all(target_os = "linux", feature = "use_shm"));
+
+    /// The leftover age, in seconds (see above).
+    pub static LEFTOVER_MAX_AGE: AtomicU64 = AtomicU64::new(14 * 24 * 60 * 60);
+
+    /// Whether this process has swept yet.
+    static SWEPT: AtomicBool = AtomicBool::new(false);
+
+    /// A private directory, removed with everything in it on drop.
+    pub struct TempDir {
+        pub path: PathBuf,
     }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            sys::remove_private_dir(&self.path);
+        }
+    }
+
+    /// A fresh private directory for one compile, in the per-user base
+    /// directory. The first one in this process sweeps the base directory
+    /// first.
+    pub fn private_dir() -> Result<TempDir, Error> {
+        let base = sys::base_dir(USE_SHM)?;
+        let dir = TempDir { path: sys::private_dir(&base)? };
+        if !SWEPT.swap(true, Ordering::AcqRel) {
+            if let Ok(reference) = fs::metadata(&dir.path).and_then(|m| m.modified()) {
+                sweep(&base, reference);
+            }
+        }
+        Ok(dir)
+    }
+
+    /// Is a directory with timestamp `t` older, either way, than the leftover
+    /// age?
+    fn leftover(t: SystemTime, reference: SystemTime) -> bool {
+        // in whole seconds, as the C header compares, so both agree exactly
+        let max = LEFTOVER_MAX_AGE.load(Ordering::Relaxed).min(i64::MAX as u64) as i64;
+        let diff = seconds(t).saturating_sub(seconds(reference));
+        diff > max || diff < -max
+    }
+
+    /// `t` in whole seconds since 1970, rounded down (as a time_t is).
+    fn seconds(t: SystemTime) -> i64 {
+        match t.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => d.as_secs().min(i64::MAX as u64) as i64,
+            Err(e) => {
+                let before = e.duration();
+                -(before.as_secs().min(i64::MAX as u64) as i64) - i64::from(before.subsec_nanos() > 0)
+            }
+        }
+    }
+
+    /// The sweep (see above): removes the private directories in `base` older
+    /// than the leftover age. `reference`: the timestamp of the private
+    /// directory just made. Errors are ignored: whatever is left is for a
+    /// later sweep.
+    pub fn sweep(base: &Path, reference: SystemTime) {
+        let Ok(entries) = fs::read_dir(base) else { return };
+        for entry in entries.flatten() {
+            // the listing's metadata doesn't follow links
+            if !entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| leftover(t, reference)) {
+                continue;
+            }
+            let path = entry.path();
+            // only a real directory of this user. (On Windows, a live one holds
+            // only its loaded dll, which can't be deleted: then removing it
+            // fails, and leaves it be.)
+            if sys::sweepable(&path) {
+                sys::remove_private_dir(&path);
+            }
+        }
+    }
+}
+
+/// Sets the leftover age: private directories older than `age` are removed by
+/// this process's sweep (default: 14 days). The sweep runs once per process,
+/// at its first compile by a compiler program, and removes what crashed
+/// processes left behind. The base directory is shared by every program of
+/// this user, and by every version of this crate and of the C header, so
+/// different leftover ages may be in use at once, and the shortest one wins:
+/// intended, since no compile comes near any sensible leftover age. Keep it
+/// large: well above the longest a compile could take (or be paused), or the
+/// sweep removes live compiles' directories. It counts whole seconds. Call it
+/// before resolving: resolving's test compile is the first compile, and
+/// sweeps.
+pub fn set_leftover_max_age(age: std::time::Duration) {
+    temp::LEFTOVER_MAX_AGE.store(age.as_secs(), std::sync::atomic::Ordering::Relaxed);
+}
+
+use temp::TempDir;
+
+/// The base directory's name, for tests.
+#[doc(hidden)]
+pub const __TEMP_NAME: &str = temp::NAME;
+
+/// The base directory compiles use now (made if missing), for tests.
+#[doc(hidden)]
+pub fn __base_dir() -> Result<PathBuf, String> {
+    sys::base_dir(temp::USE_SHM).map_err(|e| e.to_string())
+}
+
+/// Sweeps `base` now, as the first compile does with the real base directory.
+#[doc(hidden)]
+pub fn __sweep(base: &Path) {
+    temp::sweep(base, std::time::SystemTime::now());
 }
 
 #[cfg(unix)]
@@ -289,7 +481,7 @@ mod sys {
     use super::*;
     use std::ffi::{CString, OsString};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
     pub const SYSTEM_COMPILERS: &[&str] = &["cc", "gcc", "clang"];
@@ -297,13 +489,105 @@ mod sys {
     pub const EXTRA_FLAGS: &[&str] = &["-fPIC"];
     /// what `C_AOT_EXPORT` is defined as, in every compile
     pub const EXPORT: &str = "";
-    pub const KEEP_DIR_WHILE_LOADED: bool = false;
+    /// what the compiler's temp directory is set with
+    pub const TEMP_VARIABLES: &[&str] = &["TMPDIR"];
 
-    pub fn temp_dir() -> Result<TempDir, Error> {
-        let mut template = std::env::temp_dir()
-            .join("c_aot_compile.XXXXXX")
-            .into_os_string()
-            .into_vec();
+    fn euid() -> u32 {
+        // SAFETY: geteuid can't fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Opens a directory itself, never a link to one.
+    fn open_dir(path: &Path) -> io::Result<File> {
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    }
+
+    fn not_private(path: &Path) -> Error {
+        Error::Io {
+            context: "the temp base directory must be a directory (not a link) owned by this user and private to it (mode 0700)",
+            source: io::Error::new(io::ErrorKind::PermissionDenied, path.display().to_string()),
+        }
+    }
+
+    /// The directory the base directory goes in: with `use_shm` (the use_shm
+    /// feature), `shm` (`/dev/shm`, a memory file system) if it is a writable
+    /// directory, even if `TMPDIR` is set. Else, and where `shm` isn't usable
+    /// (AWS Lambda has no `/dev/shm`), the system's temp directory, found as
+    /// `std::env::temp_dir()` does, and as the C header does, so both find the
+    /// same base directory: `TMPDIR` if set (and not empty, unlike std); else,
+    /// on Apple systems, the per-user temp directory; else `/data/local/tmp`
+    /// on Android, `/tmp` elsewhere.
+    /// Known and accepted: where `/dev/shm` is the only writable directory (a
+    /// container with a read-only root file system), that takes
+    /// `TMPDIR=/dev/shm` or the use_shm feature; it isn't found on its own.
+    pub(crate) fn temp_root(use_shm: bool, shm: &Path) -> PathBuf {
+        let writable = || {
+            let Ok(c_path) = CString::new(shm.as_os_str().as_bytes()) else { return false };
+            // SAFETY: a NUL terminated path.
+            unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+        };
+        if use_shm && shm.is_dir() && writable() {
+            return shm.to_path_buf();
+        }
+        // std::env::temp_dir()'s rule, written out so that an empty TMPDIR
+        // counts as unset (std would return ""), and so it is the C header's
+        match std::env::var_os("TMPDIR") {
+            Some(dir) if !dir.is_empty() => return PathBuf::from(dir),
+            _ => {}
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // the per-user temp directory
+            let mut buf = vec![0u8; 1024];
+            // SAFETY: a buffer of buf.len() bytes.
+            let n = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 && n <= buf.len() {
+                buf.truncate(n - 1); // without the NUL
+                return PathBuf::from(OsString::from_vec(buf));
+            }
+        }
+        if cfg!(target_os = "android") {
+            PathBuf::from("/data/local/tmp")
+        } else {
+            PathBuf::from("/tmp")
+        }
+    }
+
+    /// The per-user base directory (see "temporary directories") under
+    /// [`temp_root`], made if missing. An error if it isn't a real directory
+    /// owned by this user and private to it. Known and accepted: a TMPDIR on
+    /// a file system that keeps no Unix owners or modes (vfat, exFAT, WSL's
+    /// /mnt/c, some SMB mounts) always fails this, so it isn't supported. Nor
+    /// is a TMPDIR others can rename in (world-writable without the sticky
+    /// bit, which /tmp always has): the private directory is then made in the
+    /// checked base directory by its path, which someone else could swap for
+    /// a link meanwhile.
+    pub fn base_dir(use_shm: bool) -> Result<PathBuf, Error> {
+        let root = temp_root(use_shm, Path::new("/dev/shm"));
+        let base = root.join(format!("{}-{}", temp::NAME, euid()));
+        match fs::DirBuilder::new().mode(0o700).create(&base) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(Error::Io {
+                    context: "creating the temp base directory",
+                    source,
+                })
+            }
+        }
+        let meta = open_dir(&base).and_then(|d| d.metadata()).map_err(|_| not_private(&base))?;
+        if !meta.is_dir() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
+            return Err(not_private(&base));
+        }
+        Ok(base)
+    }
+
+    /// A fresh private (0700) directory in `base`.
+    pub fn private_dir(base: &Path) -> Result<PathBuf, Error> {
+        let mut template = base.join("XXXXXX").into_os_string().into_vec();
         template.push(0);
         // SAFETY: template is NUL terminated and writable; mkdtemp only
         // replaces the trailing XXXXXX.
@@ -314,10 +598,21 @@ mod sys {
             });
         }
         template.pop(); // the NUL
-        Ok(TempDir(OsString::from_vec(template).into()))
+        Ok(PathBuf::from(OsString::from_vec(template)))
     }
 
-    /// The source file, read + write, already unlinked.
+    /// For the sweep: is `path` a real directory (not a link) of this user?
+    pub fn sweepable(path: &Path) -> bool {
+        open_dir(path).and_then(|d| d.metadata()).is_ok_and(|m| m.is_dir() && m.uid() == euid())
+    }
+
+    /// Removes the private directory at `path`, not following links.
+    pub fn remove_private_dir(path: &Path) {
+        let _ = fs::remove_dir_all(path);
+    }
+
+    /// The source file, read + write, already unlinked: a crash then doesn't
+    /// leave the source on disk until the sweep.
     pub fn create_source(path: &Path) -> io::Result<File> {
         let file = File::options()
             .read(true)
@@ -325,11 +620,11 @@ mod sys {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        let _ = fs::remove_file(path); // the directory is removed anyway
+        let _ = fs::remove_file(path);
         Ok(file)
     }
 
-    /// The library file, held open while it's loaded.
+    /// The library file, held open while it is loaded.
     pub fn open_library_file(path: &Path) -> io::Result<File> {
         File::open(path)
     }
@@ -372,6 +667,48 @@ mod sys {
     }
 
     pub fn configure(_command: &mut Command) {}
+
+    /// Did starting a program fail because the file is still open for writing?
+    pub fn busy(e: &io::Error) -> bool {
+        e.raw_os_error() == Some(libc::ETXTBSY)
+    }
+
+    /// Nothing on Unix: the private directory is removed when the compile
+    /// returns.
+    pub fn keep_only_library(_dir: &Path) {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Without a usable /dev/shm (AWS Lambda has none), the base
+        /// directory goes under the temp directory, memory files or not.
+        #[test]
+        fn temp_root_falls_back_without_shm() {
+            // TMPDIR if set and not empty, else the system's default: the
+            // per-user directory on Apple systems (only checked to be absolute
+            // here), /data/local/tmp on Android, /tmp elsewhere. In /dev/shm
+            // only when asked to and usable
+            let missing = Path::new("/c_aot_test_no_such_shm");
+            let tmpdir = match std::env::var_os("TMPDIR").filter(|d| !d.is_empty()) {
+                Some(dir) => PathBuf::from(dir),
+                None if cfg!(target_vendor = "apple") => {
+                    let found = temp_root(false, missing);
+                    assert!(found.is_absolute(), "{}", found.display());
+                    found
+                }
+                None if cfg!(target_os = "android") => PathBuf::from("/data/local/tmp"),
+                None => PathBuf::from("/tmp"),
+            };
+            assert_eq!(temp_root(true, missing), tmpdir);
+            assert_eq!(temp_root(false, missing), tmpdir);
+            let shm = Path::new("/dev/shm");
+            if shm.is_dir() {
+                assert_eq!(temp_root(true, shm), shm);
+                assert_eq!(temp_root(false, shm), tmpdir);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -389,14 +726,78 @@ mod sys {
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn GetTempPathW(size: u32, buffer: *mut u16) -> u32;
+        fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
     }
 
-    const DELETE: u32 = 0x0001_0000;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // read, write, delete
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: i32, info: *mut c_void, size: u32, needed: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32, sd: *mut *mut c_void, size: *mut u32) -> i32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: i32,
+            info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            sd: *mut *mut c_void,
+        ) -> u32;
+        fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
+        fn GetSecurityDescriptorDacl(sd: *mut c_void, present: *mut i32, dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
+        fn GetSecurityDescriptorControl(sd: *mut c_void, control: *mut u16, revision: *mut u32) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: i32,
+            info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+        fn CreateWellKnownSid(kind: i32, domain: *mut c_void, sid: *mut c_void, size: *mut u32) -> i32;
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        security_descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+
+    const TOKEN_QUERY: u32 = 0x8;
+    const TOKEN_USER: i32 = 1; // TokenUser
+    const TOKEN_OWNER: i32 = 4; // TokenOwner
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: i32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+    const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+    const SECURITY_MAX_SID_SIZE: usize = 68;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // needed to open a directory
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000; // a link itself, not its target
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     pub const SYSTEM_COMPILERS: &[&str] = &["gcc", "clang", "cc"];
@@ -404,60 +805,277 @@ mod sys {
     pub const EXTRA_FLAGS: &[&str] = &[];
     /// what `C_AOT_EXPORT` is defined as, in every compile
     pub const EXPORT: &str = "__declspec(dllexport)";
-    pub const KEEP_DIR_WHILE_LOADED: bool = true;
+    /// what the compiler's temp directory is set with: gcc's driver reads
+    /// TMPDIR first, then TMP, then TEMP; others GetTempPath (TMP, then TEMP)
+    pub const TEMP_VARIABLES: &[&str] = &["TMP", "TEMP", "TMPDIR"];
 
-    pub fn temp_dir() -> Result<TempDir, Error> {
+    /// Is `meta` a real directory, not a link (a symlink or a junction)?
+    fn real_dir(meta: &fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+
+    /// Opens the directory at `path` itself (not a link's target).
+    fn open_dir(path: &Path, access: u32, share: u32) -> io::Result<File> {
+        File::options()
+            .access_mode(access)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    /// Removes everything in `dir` except the entry named `keep`, not
+    /// following links. Best effort.
+    fn empty_dir(dir: &Path, keep: Option<&str>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if keep.is_some_and(|k| entry.file_name().eq_ignore_ascii_case(k)) {
+                continue;
+            }
+            let path = entry.path();
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if real_dir(&meta) => {
+                    let _ = fs::remove_dir_all(&path);
+                }
+                Ok(meta) if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) => {
+                    let _ = fs::remove_dir(&path); // a link to a directory: removes the link, not its target
+                }
+                _ => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// The temp directory, as the C header finds it (`GetTempPath`: TMP, then
+    /// TEMP, ...), so both find the same base directory.
+    fn temp_root() -> io::Result<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: the buffer holds buffer.len() u16s.
+        let n = unsafe { GetTempPathW(buffer.len() as u32, buffer.as_mut_ptr()) } as usize;
+        if n == 0 || n >= buffer.len() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])))
+    }
+
+    /// This process's token information `class` (TOKEN_USER, TOKEN_OWNER), in
+    /// a buffer aligned for it. Both start with a pointer to a SID.
+    fn token_info(class: i32) -> Option<Vec<u64>> {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: the current process's pseudo handle, and an out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let mut size = 0u32;
+        // SAFETY: asks for the size only.
+        unsafe { GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut size) };
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8).max(1)];
+        // SAFETY: the buffer holds at least size bytes.
+        let ok = unsafe { GetTokenInformation(token, class, buffer.as_mut_ptr().cast(), size, &mut size) } != 0;
+        // SAFETY: the token handle from OpenProcessToken.
+        unsafe { CloseHandle(token) };
+        ok.then_some(buffer)
+    }
+
+    /// The SID at the start of a TOKEN_USER / TOKEN_OWNER.
+    fn sid_of(info: &[u64]) -> *mut c_void {
+        info[0] as usize as *mut c_void
+    }
+
+    /// May `owner` own the base directory? This user; the owner of what this
+    /// process creates (the administrators group, for an elevated
+    /// administrator); and the administrators group and the system, which can
+    /// do anything anyway.
+    fn owner_ok(owner: *mut c_void, user: &[u64], default_owner: Option<&[u64]>) -> bool {
+        // SAFETY: valid SIDs, from the token and GetSecurityInfo.
+        if unsafe { EqualSid(owner, sid_of(user)) } != 0 || default_owner.is_some_and(|o| unsafe { EqualSid(owner, sid_of(o)) } != 0) {
+            return true;
+        }
+        [WIN_BUILTIN_ADMINISTRATORS_SID, WIN_LOCAL_SYSTEM_SID].into_iter().any(|kind| {
+            let mut sid = [0u64; SECURITY_MAX_SID_SIZE.div_ceil(8)];
+            let mut size = SECURITY_MAX_SID_SIZE as u32;
+            // SAFETY: a buffer of size bytes for the SID, compared once made.
+            unsafe { CreateWellKnownSid(kind, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut size) != 0 && EqualSid(owner, sid.as_mut_ptr().cast()) != 0 }
+        })
+    }
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain([0]).collect()
+    }
+
+    /// The per-user base directory (see "temporary directories"),
+    /// `%TEMP%\<NAME>-<the user's SID>`, made if missing. Known and accepted:
+    /// the name is long (about 80 characters), and Windows paths are often
+    /// limited to MAX_PATH (the compilers' own are), so a very long %TEMP%
+    /// (over about 130 characters) can make compiles fail for want of room.
+    /// Like Unix's `<uid>`, the SID gives each user one of their own, even if
+    /// TMP / TEMP is a shared directory. It is made private: only this user has
+    /// access, and that is inherited by everything in it. An error if it can't
+    /// be made, isn't a real directory, or someone else owns it.
+    pub fn base_dir(_memory: bool) -> Result<PathBuf, Error> {
+        let err = |context| move |source| Error::Io { context, source };
+        let root = temp_root().map_err(err("getting the temp directory"))?;
+        let user = token_info(TOKEN_USER).ok_or_else(|| err("getting this user's SID")(io::Error::last_os_error()))?;
+        let default_owner = token_info(TOKEN_OWNER);
+        let sid = {
+            let mut string = std::ptr::null_mut();
+            // SAFETY: the user's SID, and an out pointer freed below.
+            if unsafe { ConvertSidToStringSidW(sid_of(&user), &mut string) } == 0 {
+                return Err(err("getting this user's SID")(io::Error::last_os_error()));
+            }
+            // SAFETY: a NUL terminated string from ConvertSidToStringSidW.
+            let len = (0..).take_while(|&i| unsafe { *string.add(i) } != 0).count();
+            // SAFETY: len u16s, then freed once.
+            let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(string, len) });
+            unsafe { LocalFree(string.cast()) };
+            sid
+        };
+        let base = root.join(format!("{}-{}", temp::NAME, sid));
+        // only this user, not inherited from TMP (P), and passed on to what's
+        // in it (OICI)
+        struct LocalMemory(*mut c_void);
+        impl Drop for LocalMemory {
+            fn drop(&mut self) {
+                // SAFETY: from a function that hands back LocalAlloc'd memory.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+        let private_sd = {
+            let sddl = wide(OsStr::new(&format!("D:P(A;OICI;FA;;;{sid})")));
+            let mut sd = std::ptr::null_mut();
+            // SAFETY: a NUL terminated string, and an out pointer freed on drop.
+            if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+                return Err(err("making a private security descriptor")(io::Error::last_os_error()));
+            }
+            LocalMemory(sd)
+        };
+        let attributes = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: private_sd.0,
+            inherit_handle: 0,
+        };
+        // SAFETY: a NUL terminated path, and valid security attributes.
+        let made = unsafe { CreateDirectoryW(wide(base.as_os_str()).as_ptr(), &attributes) } != 0;
+        let error = io::Error::last_os_error();
+        if !made && error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err("creating the temp base directory")(error));
+        }
+        // what is there now: a real directory (not a link), with a trusted owner
+        let not_ours = || Error::Io {
+            context: "the temp base directory must be a directory (not a file or a link) owned by this user",
+            source: io::Error::new(io::ErrorKind::PermissionDenied, base.display().to_string()),
+        };
+        let dir = open_dir(&base, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).map_err(|_| not_ours())?;
+        if !dir.metadata().is_ok_and(|m| real_dir(&m)) {
+            return Err(not_ours());
+        }
+        use std::os::windows::io::AsRawHandle;
+        let mut owner = std::ptr::null_mut();
+        let mut existing_dacl: *mut c_void = std::ptr::null_mut();
+        let mut sd = std::ptr::null_mut();
+        let null = std::ptr::null_mut();
+        // SAFETY: a live handle with READ_CONTROL, and out pointers; sd freed on drop.
+        let rc = unsafe {
+            GetSecurityInfo(dir.as_raw_handle().cast(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut owner, null, &mut existing_dacl, null, &mut sd)
+        };
+        let existing_sd = LocalMemory(sd);
+        if rc != 0 || !owner_ok(owner, &user, default_owner.as_deref()) {
+            return Err(not_ours());
+        }
+        // private whatever made it, not only when made here: something else
+        // may have, with what it inherited from TMP. (Directories made in it
+        // from now on inherit this.) Only when it isn't already: setting it
+        // walks everything in the directory, to pass it on.
+        let (mut present, mut defaulted, mut dacl) = (0, 0, std::ptr::null_mut());
+        // SAFETY: the security descriptor made above, and out pointers into it.
+        let rc = if unsafe { GetSecurityDescriptorDacl(private_sd.0, &mut present, &mut dacl, &mut defaulted) } != 0 {
+            // an ACL starts with its revision (u8), a pad (u8) and its size in bytes (u16)
+            // SAFETY: both point to ACLs at least 4 bytes long, and their sizes bound the compare.
+            let size = |acl: *mut c_void| unsafe { u16::from_le_bytes([*acl.cast::<u8>().add(2), *acl.cast::<u8>().add(3)]) as usize };
+            let (mut control, mut revision) = (0u16, 0u32);
+            // SAFETY: the existing security descriptor, and out pointers.
+            let protected = unsafe { GetSecurityDescriptorControl(existing_sd.0, &mut control, &mut revision) } != 0 && control & SE_DACL_PROTECTED != 0;
+            let already = protected
+                && !dacl.is_null()
+                && !existing_dacl.is_null()
+                && size(dacl) == size(existing_dacl)
+                // SAFETY: both ACLs are size(dacl) bytes long.
+                && unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size(dacl)) == std::slice::from_raw_parts(existing_dacl.cast::<u8>(), size(dacl)) };
+            if already {
+                0
+            } else {
+                let null = std::ptr::null_mut();
+                // SAFETY: a live handle with WRITE_DAC, and the DACL from above.
+                unsafe { SetSecurityInfo(dir.as_raw_handle().cast(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null, null, dacl, null) }
+            }
+        } else {
+            io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32
+        };
+        if rc != 0 {
+            return Err(err("making the temp base directory private")(io::Error::from_raw_os_error(rc as i32)));
+        }
+        Ok(base)
+    }
+
+    /// A fresh directory in `base` (with base's permissions).
+    pub fn private_dir(base: &Path) -> Result<PathBuf, Error> {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir();
+        let err = |source| Error::Io { context: "creating temp directory", source };
         for _ in 0..100 {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let name = format!(
-                "c_aot_compile.{:x}.{:x}.{:x}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed),
-                nanos
-            );
+            let name = format!("{:x}.{:x}.{:x}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed), nanos);
             let path = base.join(name);
             match fs::create_dir(&path) {
-                Ok(()) => return Ok(TempDir(path)),
+                Ok(()) => return Ok(path),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(source) => {
-                    return Err(Error::Io {
-                        context: "creating temp directory",
-                        source,
-                    })
-                }
+                Err(source) => return Err(err(source)),
             }
         }
-        Err(Error::Io {
-            context: "creating temp directory",
-            source: io::Error::new(io::ErrorKind::AlreadyExists, "names kept colliding"),
-        })
+        Err(err(io::Error::new(io::ErrorKind::AlreadyExists, "names kept colliding")))
+    }
+
+    /// For the sweep: is `path` a real directory (not a link)?
+    pub fn sweepable(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| real_dir(&m))
+    }
+
+    /// Removes the private directory at `path`, not following links. A
+    /// loaded dll in it can't be deleted, so then the directory stays (see
+    /// "temporary directories").
+    pub fn remove_private_dir(path: &Path) {
+        empty_dir(path, None);
+        let _ = fs::remove_dir(path);
     }
 
     /// The source file, read + write, deleted when its last handle closes
-    /// (the compiler's copy of the handle too).
+    /// (the compiler's too), so a crash doesn't leave the source on disk
+    /// until the sweep.
     pub fn create_source(path: &Path) -> io::Result<File> {
         File::options()
             .read(true)
             .write(true)
             .create_new(true)
             .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-            .share_mode(FILE_SHARE_ALL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .attributes(FILE_ATTRIBUTE_TEMPORARY)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
             .open(path)
     }
 
-    /// The library file, held open (delete-on-close) while it's loaded: a
-    /// loaded dll can't be deleted, so it goes away once unloaded and closed.
+    /// The library file, held open delete-on-close while it is loaded: a
+    /// loaded dll can't be deleted, so Windows deletes it once it is unloaded
+    /// and this is closed, by drop. If the process ends without dropping it,
+    /// Windows usually deletes it too, leaving only the empty directory (if
+    /// it unmaps the dll before closing this; that order isn't documented,
+    /// nor tested here), and else the sweep removes the lot.
     pub fn open_library_file(path: &Path) -> io::Result<File> {
         File::options()
-            .read(true)
             .access_mode(GENERIC_READ | DELETE)
-            .share_mode(FILE_SHARE_ALL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
             .open(path)
     }
@@ -489,6 +1107,20 @@ mod sys {
 
     pub fn configure(command: &mut Command) {
         command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    /// Windows has no ETXTBSY.
+    pub fn busy(_e: &io::Error) -> bool {
+        false
+    }
+
+    /// Deletes all but the library in the private directory `dir` once the
+    /// compiler is done (the source, and what the compiler made besides, such
+    /// as the import library lib.lib and lib.exp that MSVC style linkers
+    /// write), so that while the library is loaded its directory holds only
+    /// the library.
+    pub fn keep_only_library(dir: &Path) {
+        empty_dir(dir, Some(LIB_NAME));
     }
 }
 
@@ -601,19 +1233,20 @@ impl Candidate {
 
 /// The memory first preset: the candidates to try when keeping source and
 /// compiled code in memory matters most, then speed. It is a priority, not a guarantee: where only
-/// a compiler program that writes temporary files exists (macOS or Windows
-/// without a libtcc), that program is still used, last. What writes nothing:
-/// libtcc, and on Linux the compilers below, whose source and library are
-/// memory files and whose own temporary files go to `/dev/shm`. The order:
-/// - **Linux:** `$CC`, then `cc`, `gcc`, `clang` (their source and library are
-///   memory files: nothing touches disk), then your bundled libtcc and the system's
-///   as the fallback, then `tcc` as a program, last.
-/// - **Elsewhere** (macOS, Windows, other Unix): your bundled libtcc and the
-///   system's first (the only option that never touches disk there), then `tcc` as a program (it
-///   compiles fastest), then `$CC`, then `cc`, `gcc`, `clang` (Windows: `gcc`,
-///   `clang`, `cc`).
-/// - **Linux with the `no_memory_files` feature:** as "elsewhere", except that
-///   `tcc` as a program stays last, as on Linux.
+/// a compiler program that writes temporary files exists, that program is
+/// still used, last. What writes nothing to disk: libtcc, and, on Linux with
+/// the `use_shm` feature, the compilers below, whose source and library are
+/// memory files (or files in `/dev/shm`) and whose own temporary files go in
+/// a private directory in `/dev/shm`. The order:
+/// - **Linux with the `use_shm` feature:** `$CC`, then `cc`, `gcc`, `clang`
+///   (nothing touches disk), then your bundled libtcc and the system's as the
+///   fallback, then `tcc` as a program, last.
+/// - **Everywhere else** (Linux by default, macOS, Windows, other Unix): your
+///   bundled libtcc and the system's first (the only option that never
+///   touches disk there), then `tcc` as a program (it compiles fastest; last
+///   on Linux), then `$CC`, then `cc`, `gcc`, `clang` (Windows: `gcc`,
+///   `clang`, `cc`). On Linux by default the compilers' source and library
+///   are memory files, but their own temporary files are on disk.
 ///
 /// Why `tcc` as a program is last on Linux: a tcc older than `mob@772dc70d`
 /// (2026-11-26; that includes 0.9.27, the last release, and so most installed
@@ -629,7 +1262,10 @@ impl Candidate {
 /// system's" libtcc is an installed one, found by the loader; it is skipped if
 /// there is none.
 pub fn memory_first_candidates(bundled_tcc_library: Option<&Path>) -> Vec<Candidate> {
-    const MEMORY_FILES: bool = cfg!(all(target_os = "linux", not(feature = "no_memory_files")));
+    // with /dev/shm, the system compilers keep nothing on disk. (Decided at
+    // build time: where /dev/shm turns out unusable at run time, their temp
+    // files go under TMPDIR, yet they still come first. Known and accepted.)
+    const IN_MEMORY: bool = temp::USE_SHM;
     let tcc_libraries: Vec<Candidate> = bundled_tcc_library
         .into_iter()
         .chain([Path::new(SYSTEM_TCC_LIBRARY)])
@@ -641,7 +1277,7 @@ pub fn memory_first_candidates(bundled_tcc_library: Option<&Path>) -> Vec<Candid
     let tcc_last = cfg!(target_os = "linux"); // see above
 
     let mut list = Vec::new();
-    if MEMORY_FILES {
+    if IN_MEMORY {
         // the system compilers keep nothing on disk: they come first
         list.push(Candidate::env("CC"));
         list.extend(programs);
@@ -1220,8 +1856,8 @@ pub fn __compile_with_executable(compiler: &Path, args: &[&str], source: &str) -
 
 /// Linux: the source and the library of a compiler program live in memory
 /// files (`memfd_create`), so neither touches disk. Everywhere else, or with
-/// the `no_memory_files` feature, `files` is `None` and a private temp
-/// directory holds them.
+/// the `no_memory_files` feature, `files` is `None` and they are files in the
+/// private temp directory.
 #[cfg(all(target_os = "linux", not(feature = "no_memory_files")))]
 mod memory {
     use super::*;
@@ -1237,25 +1873,26 @@ mod memory {
         }
     }
 
-    /// The source's and the library's memory files, if the system has them
-    /// (and `/dev/fd`, which the compiler writes its output through).
-    pub fn files() -> Option<(File, File)> {
-        if !Path::new("/dev/fd/0").exists() {
-            return None;
+    /// The source's and the library's memory files. They are required: if
+    /// the system has none (or no `/dev/fd`, which the compiler writes its
+    /// output through), compiling fails, and resolving moves on to the next
+    /// candidate, rather than write files.
+    pub fn files() -> Result<Option<(File, File)>, Error> {
+        let err = |source| Error::Io {
+            context: "creating memory files (the no_memory_files feature uses files)",
+            source,
+        };
+        let (source, library) = (memfd(c"c_aot_source").map_err(err)?, memfd(c"c_aot_library").map_err(err)?);
+        // the compiler writes through /dev/fd/1: check /dev/fd with a memory
+        // file just made (not /dev/fd/0, which is missing if this process
+        // closed stdin)
+        if !Path::new(&format!("/dev/fd/{}", source.as_raw_fd())).exists() {
+            return Err(Error::Io {
+                context: "memory files need /dev/fd (the no_memory_files feature uses files)",
+                source: io::Error::new(io::ErrorKind::NotFound, "/dev/fd"),
+            });
         }
-        Some((memfd(c"c_aot_source").ok()?, memfd(c"c_aot_library").ok()?))
-    }
-
-    /// The `TMPDIR` for the compiler, when its source and library are in
-    /// memory files: `/dev/shm`, a memory file system, if it is a writable
-    /// directory, even if the caller set `TMPDIR`: the point of memory files
-    /// is to stay off disk.
-    pub fn child_tmpdir() -> Option<PathBuf> {
-        let shm = Path::new("/dev/shm");
-        let c_path = CString::new("/dev/shm").expect("no NUL");
-        // SAFETY: c_path is NUL terminated.
-        let writable = unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) } == 0;
-        (shm.is_dir() && writable).then(|| shm.to_path_buf())
+        Ok(Some((source, library)))
     }
 
     /// Loads the library in a memory file. The loader names a library by the
@@ -1284,13 +1921,8 @@ mod memory {
 mod memory {
     use super::*;
 
-    pub fn files() -> Option<(File, File)> {
-        None
-    }
-
-    #[allow(dead_code)]
-    pub fn child_tmpdir() -> Option<PathBuf> {
-        None
+    pub fn files() -> Result<Option<(File, File)>, Error> {
+        Ok(None)
     }
 
     #[allow(dead_code)]
@@ -1300,37 +1932,34 @@ mod memory {
 }
 
 fn compile_executable(compiler: &Path, candidate_args: &[String], source: &str) -> Result<Library, Error> {
-    // declared first, so it's dropped (removed) last: after the child is
-    // waited on and every file in it is closed
-    let dir: Option<TempDir>;
+    let memory_files = memory::files()?;
+    // The compile's private directory (see "temporary directories"). The
+    // compiler's TMPDIR (Windows: TMP, TEMP and TMPDIR) is set to it, so what
+    // the compiler writes there itself is removed with it. Declared before
+    // everything in it, so it's dropped (removed) last: after the child is
+    // waited on and every file in it is closed.
+    // Memory files or not, a compile needs this writable directory: it is the
+    // compiler's TMPDIR, and gcc and clang write their object file there
+    // anyway. So there is deliberately no route without one.
+    let dir = temp::private_dir()?;
     let mut src: File;
     let lib_arg: PathBuf; // what the compiler is told to write to
     let stdout: Stdio;
     let memory_library: Option<File>;
-    // the compiler's own temporary files go where its TMPDIR says: with a temp
-    // directory, that private directory (contained, and removed with it); with
-    // memory files, a memory file system. unix only: Windows compilers look at
-    // TMP / TEMP, which this doesn't change
-    let child_tmpdir: Option<PathBuf>;
-    match memory::files() {
+    match memory_files {
         Some((memory_source, library)) => {
             // the compiler writes the library to its stdout, a memory file
-            dir = None;
             src = memory_source;
             lib_arg = PathBuf::from("/dev/fd/1");
             stdout = Stdio::from(library.try_clone().map_err(io_err("duplicating the library file"))?);
             memory_library = Some(library);
-            child_tmpdir = memory::child_tmpdir();
         }
         None => {
-            let temp = sys::temp_dir()?;
-            // source -> file, unlinked at once, which becomes the compiler's stdin
-            src = sys::create_source(&temp.0.join("src.c")).map_err(io_err("creating source file"))?;
-            lib_arg = temp.0.join(sys::LIB_NAME);
+            // source -> a file in the directory, which becomes the compiler's stdin
+            src = sys::create_source(&dir.path.join("src.c")).map_err(io_err("creating source file"))?;
+            lib_arg = dir.path.join(sys::LIB_NAME);
             stdout = Stdio::null();
             memory_library = None;
-            child_tmpdir = cfg!(unix).then(|| temp.0.clone());
-            dir = Some(temp);
         }
     }
     src.write_all(source.as_bytes())
@@ -1350,11 +1979,24 @@ fn compile_executable(compiler: &Path, candidate_args: &[String], source: &str) 
         .stdin(Stdio::from(src))
         .stdout(stdout)
         .stderr(Stdio::piped());
-    if let Some(tmpdir) = &child_tmpdir {
-        command.env("TMPDIR", tmpdir);
+    for variable in sys::TEMP_VARIABLES {
+        command.env(variable, &dir.path);
     }
     sys::configure(&mut command);
-    let mut child = command.spawn().map_err(io_err("starting compiler"))?;
+    // ETXTBSY: the compiler is a file some process still has open for
+    // writing, such as a script just written while another thread started a
+    // program (whose child holds a copy of the write handle until it execs).
+    // That passes within moments, so retry for a while (half a second at most)
+    let mut busy = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Err(e) if sys::busy(&e) && busy < 50 => {
+                busy += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result.map_err(io_err("starting compiler"))?,
+        }
+    };
     drop(command); // releases its copy of the source file handle
 
     // read stderr to EOF: keep the first bytes (constant space), but keep
@@ -1368,7 +2010,13 @@ fn compile_executable(compiler: &Path, candidate_args: &[String], source: &str) 
     // drop the pipe before waiting: if reading failed, the compiler gets EPIPE
     // instead of blocking forever
     drop(stderr);
+    // Waiting only fails (ECHILD) when the compiler was already reaped by
+    // someone else: SIGCHLD ignored (the kernel reaps, after the compiler
+    // exits), or another thread's waitpid(-1). Either way it has exited, so
+    // returning removes `dir` without pulling it out from under a compiler
+    // that is still running.
     let status = child.wait().map_err(io_err("waiting for compiler"))?;
+    sys::keep_only_library(&dir.path); // Windows (the source's handle was dropped after spawning)
     let truncated = read_result.map_err(io_err("reading compiler's stderr"))?;
 
     if !status.success() {
@@ -1382,25 +2030,28 @@ fn compile_executable(compiler: &Path, candidate_args: &[String], source: &str) 
         });
     }
 
-    // hold the library file while it's loaded, so its inode can't be reused
-    // for a later library while this one is still loaded
-    let (code, handle, kept_dir) = match memory_library {
+    // the library file, held while loaded (Unix: so its inode can't be reused
+    // meanwhile; Windows: delete-on-close, so the dll goes once unloaded and
+    // this is closed, by drop, and usually when the process ends too)
+    let handle;
+    let file;
+    match memory_library {
         Some(library) => {
-            let handle = memory::load(&library).map_err(Error::Load)?;
-            (library, handle, None)
+            handle = memory::load(&library).map_err(Error::Load)?;
+            file = library;
         }
         None => {
-            let code = sys::open_library_file(&lib_arg).map_err(io_err("opening library"))?;
-            // random directory, so this path is unique
-            let handle = sys::load(&lib_arg).map_err(Error::Load)?;
-            (code, handle, if sys::KEEP_DIR_WHILE_LOADED { dir } else { None })
+            file = sys::open_library_file(&lib_arg).map_err(io_err("opening library"))?;
+            handle = sys::load(&lib_arg).map_err(Error::Load)?; // in a fresh directory, so a unique path
         }
-    };
+    }
+    // Unix: the private directory is removed here, when `dir` drops
+    let keep_dir = cfg!(windows).then_some(dir);
     Ok(Library {
         repr: Repr::Loaded {
             handle,
-            _code: code,
-            _dir: kept_dir,
+            _file: file,
+            _dir: keep_dir,
         },
     })
 }

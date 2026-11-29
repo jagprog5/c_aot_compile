@@ -31,8 +31,8 @@
  * gcc need), and nothing elsewhere.
  * - the source is a file, which is the compiler's stdin: no pipe to feed, so
  *   no deadlock, short write or SIGPIPE handling.
- * - the compiler writes the library to a file, and the library's fd is kept
- *   open while it is loaded, so its inode can't be reused.
+ * - the compiler writes the library to a file. on unix the library's fd is
+ *   kept open while it is loaded, so its inode can't be reused.
  * - where those files are depends on the system (see "files" below). the
  *   name the library is loaded by is always unique (dlopen would otherwise
  *   return an already loaded library of the same name).
@@ -44,6 +44,21 @@
  *   program at that very instant could inherit it.)
  *
  * files:
+ * - every compile by a compiler program gets a fresh private directory, which
+ *   is the compiler's TMPDIR (windows: TMP, TEMP and TMPDIR), so what a
+ *   compiler writes itself while it works (gcc's driver makes intermediate
+ *   files even with -pipe) goes there too. it is removed with everything in
+ *   it before the compile returns, whether it succeeded or not (windows: when
+ *   the result is destroyed, since a loaded dll can't be deleted). setting
+ *   these variables is the only change to the compiler's environment.
+ * - the private directories are in one base directory per user:
+ *   <tmp>/<C_AOT_TEMP_NAME>-<uid> (0700), where <tmp> is TMPDIR (or /tmp), or
+ *   /dev/shm with C_AOT_USE_SHM (linux, if it is a writable directory), and
+ *   <uid> is the user's numeric user id (id -u), so each user has one of their
+ *   own; %TEMP%\<C_AOT_TEMP_NAME>-<sid> on windows (the user's security id, and
+ *   made accessible to that user only). if the process dies during a compile,
+ *   its private directory is left there, and a later process's first compile
+ *   removes it once it is old enough. see "temporary directories" below.
  * - linux: the source and the library are memory files (memfd_create), and
  *   never touch disk. the compiler writes the library to its stdout, a memory
  *   file, by the path /dev/fd/1, and the library is loaded from
@@ -51,37 +66,29 @@
  *   a CC script) must not write anything to its stdout: that would land in the
  *   library and corrupt it (resolving then fails with "invalid ELF header").
  *   compilers don't, and their diagnostics go to stderr. a wrapper that does
- *   can redirect its own output to stderr, or use C_AOT_NO_MEMORY_FILES. if the kernel has no memfd_create, or no /dev/fd, the
- *   next case applies. define C_AOT_NO_MEMORY_FILES to use it anyway.
- * - everywhere else (macos, other unix, windows): each compile gets a fresh
- *   private (0700) directory from mkdtemp, under TMPDIR (or /tmp), holding the
- *   source (unlinked right away) and the library. it is removed before
- *   returning, whether the compile succeeded or not. these systems have no
- *   memory file a compiler can open by path. to keep the files in memory
- *   anyway, point TMPDIR at a memory file system.
- * - either way, what a compiler writes itself while it works (gcc leaves
- *   intermediate files in TMPDIR even with -pipe) goes where its TMPDIR says,
- *   and the compiler's TMPDIR is set by this header (unix; not windows):
- *   with a temp directory, to that private directory, so those files are
- *   contained and removed with it. with memory files, to /dev/shm if it is a
- *   writable directory, even if your TMPDIR is set (if /dev/shm isn't usable,
- *   yours is left as it is). this is the only change to the compiler's
- *   environment. (define C_AOT_NO_MEMORY_FILES to have everything under your
- *   TMPDIR instead.)
+ *   can redirect its own output to stderr, or use C_AOT_NO_MEMORY_FILES.
+ *   memory files are required: without memfd_create or /dev/fd, compiling
+ *   fails, and resolving moves on to the next candidate. define
+ *   C_AOT_NO_MEMORY_FILES to have them as files in the private directory, as
+ *   everywhere else. the compiler's own temp files are files on disk either
+ *   way, unless C_AOT_USE_SHM puts the base directory in /dev/shm.
+ * - everywhere else (macos, other unix, windows), and on linux with
+ *   C_AOT_NO_MEMORY_FILES: the source and the library are files in the
+ *   private directory. these systems have no memory file a compiler can open
+ *   by path. to keep the files in memory anyway, point TMPDIR at a memory file
+ *   system (or, on linux, define C_AOT_USE_SHM).
  * between the compiler exiting and dlopen, a process running as the same user
  * could modify a library on disk. a memory file has no path to open by.
  *
  * windows notes: the same design, with these differences.
- * - the directory is created under GetTempPath (TMP / TEMP) and inherits that
- *   directory's permissions (a user's default temp directory is private).
- * - the source file is deleted when its last handle closes. the compiler
- *   inherits exactly three handles (stdin, stdout, stderr), listed explicitly,
- *   so nothing else leaks into it.
- * - a loaded dll can't be deleted, so the library file is opened with
- *   delete-on-close and kept open while loaded; the directory is removed by
- *   c_aot_compile_result_destroy.
+ * - the base directory is under GetTempPath (TMP / TEMP), and the directories
+ *   inherit its permissions (a user's default temp directory is private).
+ * - the compiler inherits exactly three handles (stdin, stdout, stderr),
+ *   listed explicitly, so nothing else leaks into it.
+ * - a loaded dll can't be deleted, so a library's private directory is kept
+ *   until c_aot_compile_result_destroy unloads it.
  * - the presets try gcc, clang, cc in that order (not cc, gcc, clang), and
- *   the library is named lib.dll. -fPIC isn't passed.
+ *   the compiler writes the library as lib.dll. -fPIC isn't passed.
  * - symbols must be exported to be found: mingw gcc exports every global
  *   symbol unless something is marked dllexport; clang (msvc target) and
  *   others need __declspec(dllexport) on what you look up. C_AOT_EXPORT (see
@@ -95,15 +102,31 @@
 #define _GNU_SOURCE
 #endif
 
-// linux: the source and the library of a compiler program live in memory files
-// (memfd_create) and never touch disk. define C_AOT_NO_MEMORY_FILES to use a
-// private temp directory there too, as every other system does
+// two independent linux settings, both about where the files of a compile by a
+// compiler program are (see "files" above, and "temporary directories"):
+// - memory files, on by default: the source and the library are handed to
+//   the compiler as memory files (memfd_create), and never touch disk. define
+//   C_AOT_NO_MEMORY_FILES to have them as files in the private directory, as
+//   every other system does.
+// - /dev/shm, off by default: define C_AOT_USE_SHM to put the base directory
+//   in /dev/shm (a memory file system) rather than under TMPDIR, so that the
+//   compiler's own temp files stay in memory too. caution: see "temporary
+//   directories" on what a crash leaves behind there, which is memory.
+//   known and accepted, for this advanced, non-default combination: with
+//   C_AOT_NO_MEMORY_FILES as well, the library is a file in /dev/shm, loaded
+//   from there, which fails where /dev/shm is mounted noexec (docker's
+//   default, many hardened systems)
 #if defined(__linux__) && !defined(C_AOT_NO_MEMORY_FILES)
 #define C_AOT_MEMORY_FILES 1
+#endif
+#if defined(__linux__) && defined(C_AOT_USE_SHM)
+#define C_AOT_SHM 1
 #endif
 
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,6 +139,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <aclapi.h> // GetSecurityInfo
+#include <sddl.h>   // the security descriptor of the base directory
+#include <wchar.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "advapi32") // mingw links it by default
+#endif
 #else
 #include <dirent.h>
 #include <dlfcn.h>
@@ -130,6 +159,7 @@
 #endif
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -345,11 +375,16 @@ enum c_aot_code_type {
 struct c_aot_code_library {
   void* handle; // dlopen / LoadLibrary
 #ifdef _WIN32
-  // the library file (a HANDLE, opened delete-on-close), kept open as long as
-  // the library is loaded
+  // the private directory holding the library (see "temporary directories"),
+  // kept while the library is loaded, since a loaded dll can't be deleted.
+  // removed by destroy. malloc'd
+  char* dir;
+  // the library file (a HANDLE), held open delete-on-close: if the program
+  // exits (or dies) without destroying this, windows usually deletes the dll
+  // as it ends (if it unmaps the dll before closing this; that order isn't
+  // documented, nor tested here), leaving only the empty directory, and else
+  // the sweep removes the lot
   void* file;
-  // the directory holding the library file. malloc'd. removed by destroy
-  char* tmp_dir;
 #else
   // the (already deleted) library file, kept open as long as the library is loaded
   int fd;
@@ -400,7 +435,9 @@ static inline void c_aot_result_init(struct c_aot_compile_result* result) {
   result->value.error_msg = NULL;
 }
 
-static void c_aot_remove_dir(const char* dir);
+#ifdef _WIN32
+static void c_aot_remove_private_dir(const char* dir);
+#endif
 
 // libtcc keeps global state, so everything that uses it holds this lock. (one
 // per translation unit that includes this header; use the header from one
@@ -418,9 +455,9 @@ static void c_aot_compile_result_destroy(struct c_aot_compile_result* result) {
       struct c_aot_code_library* library = &code->value.library;
 #ifdef _WIN32
       FreeLibrary((HMODULE)library->handle);
-      CloseHandle((HANDLE)library->file); // deletes the library file
-      c_aot_remove_dir(library->tmp_dir);
-      free(library->tmp_dir);
+      CloseHandle((HANDLE)library->file); // deletes the dll
+      c_aot_remove_private_dir(library->dir);
+      free(library->dir);
 #else
       dlclose(library->handle);
       close(library->fd);
@@ -599,22 +636,555 @@ static bool c_aot_is_writable_dir(const char* path) {
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK | X_OK) == 0;
 }
 
-// removes dir and the files in it (the compiler may leave some behind on
-// failure; it makes no subdirectories). errors are ignored: best effort
-static void c_aot_remove_dir(const char* dir) {
-  DIR* d = opendir(dir);
-  if (d) {
-    struct dirent* entry;
-    while ((entry = readdir(d)) != NULL) {
-      if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
-        unlinkat(dirfd(d), entry->d_name, 0);
-      }
+// empties the directory open as fd (and closes fd): everything in it,
+// subdirectories too, without following symlinks. depth bounds the recursion.
+// known and accepted: it deletes while reading the directory, which some file
+// systems (apfs) may answer by skipping an entry. the directory then stays,
+// and a later sweep removes it
+static void c_aot_empty_dir_fd(int fd, int depth) {
+  DIR* d = fdopendir(fd);
+  if (!d) {
+    close(fd);
+    return;
+  }
+  struct dirent* entry;
+  while ((entry = readdir(d)) != NULL) {
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+      continue;
     }
-    closedir(d);
+    // a directory first emptied, then removed as one: never unlink(2) it,
+    // which some systems allow a privileged process, orphaning what's in it.
+    // (AT_SYMLINK_NOFOLLOW: a symlink is unlinked, never its target)
+    struct stat st;
+    if (fstatat(dirfd(d), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode)) {
+      int sub = depth > 0 ? openat(dirfd(d), entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+      if (sub != -1) {
+        c_aot_empty_dir_fd(sub, depth - 1);
+        unlinkat(dirfd(d), entry->d_name, AT_REMOVEDIR);
+      }
+    } else {
+      unlinkat(dirfd(d), entry->d_name, 0);
+    }
+  }
+  closedir(d); // closes fd
+}
+
+// removes dir and everything in it (what the compiler leaves behind, e.g. if
+// it crashed). errors are ignored: best effort
+static void c_aot_remove_dir(const char* dir) {
+  int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd != -1) {
+    c_aot_empty_dir_fd(fd, 16);
   }
   rmdir(dir);
 }
 #endif // !_WIN32
+
+// ======================== temporary directories ========================
+//
+// a compile by a compiler program works in a private directory of its own:
+// the compiler's TMPDIR (windows: TMP, TEMP and TMPDIR), which also holds the
+// source and the library where those aren't memory files. the compile removes
+// it, with everything in it, before it returns (windows: once the library is
+// unloaded, since a loaded dll can't be deleted). best effort: only the
+// compiler itself is waited for, so if it is killed while one of its helpers
+// (cc1, as, ld) runs on, what that writes afterwards is left to the sweep.
+//
+// why there is a sweep as well: if this process dies while a private
+// directory exists (it is killed, it crashes, the machine loses power, or it
+// returns from main while another thread compiles), nothing removes that
+// directory, and it stays with whatever the compiler wrote into it. this
+// process can't prevent that: no code runs after SIGKILL or a crash, and the
+// compiler makes its files itself, by name, so they can't be made to vanish
+// with the process. nor does the system clean up reliably (windows doesn't
+// clean %TEMP% at all by default). so the cleanup has to happen later, in a
+// process that is alive: once per process, at its first compile by a compiler
+// program, the sweep removes the private directories that are older than the
+// leftover age (14 days by default, see c_aot_set_leftover_max_age). it only
+// ever looks inside the base directory below, which holds nothing but this
+// header's private directories.
+//
+// how old means dead: no compile takes anywhere near 14 days, so a private
+// directory that old has no live owner. age is the directory's timestamp,
+// compared with that of the private directory this process just made (one
+// clock, the file system's), in 64 bits, either way: a directory dated far in
+// the future (the clock jumped back since) is removed too, so that it can't
+// stay forever. a timestamp that can't be read (a 32-bit time_t after 2038)
+// keeps the directory. what can go wrong, rarely, with a spurious compile
+// error as the result: a compile paused for longer than the leftover age (a
+// stopped process, a debugger, a machine asleep) or a clock that jumps ahead
+// by that much mid-compile. on windows, a library loaded for longer than that
+// is safe all the same: its directory holds only the dll, which windows won't
+// delete while it is loaded, so the sweep's attempt fails and leaves it be.
+//
+// the leftover age is set per process, but the base directory is shared by
+// every program of this user, and by every version of this header and of the
+// rust crate: different programs, or different versions, may well use
+// different leftover ages, and the shortest one in use wins. that is
+// intended: no compile comes near any sensible leftover age, so it only
+// matters if a program sets a very short one, which can then remove another
+// program's long compile.
+//
+// caution, with C_AOT_USE_SHM: /dev/shm is memory. a leftover there takes
+// memory for up to the leftover age (or until reboot), so a program that
+// crashes during compiles again and again, say a system service restarted in
+// a loop, can fill memory with them. that is unlikely (it takes a crash during
+// a compile each time), but consider a shorter leftover age, or leaving /dev/shm
+// off, for such a program.
+//
+// the base directory's name is predictable, so another user on the same
+// machine can make it first. compiling then fails until it is removed: a
+// compile never writes into a directory someone else controls.
+//
+// the base directory, one per user, is made when first needed and never
+// removed: <tmp>/<C_AOT_TEMP_NAME>-<uid> (unix, mode 0700, where <tmp> is
+// TMPDIR or /tmp, or /dev/shm with C_AOT_USE_SHM if it is usable, and <uid> is
+// the user's numeric user id, so each user has one of their own), or
+// %TEMP%\<C_AOT_TEMP_NAME>-<sid> (windows: the user's security id, and made
+// accessible to that user only, in case TMP / TEMP is a shared directory). if
+// it isn't a real directory owned by this user (unix: and private), compiling
+// fails rather than work somewhere else.
+
+// the base directory's name (unix: followed by "-<uid>"). a fixed random uuid,
+// so that nothing else ever uses it. never change it: every version of this
+// header, and of the rust crate (which uses the same name), must agree on it,
+// so that each one's sweep sees the others' leftovers
+#define C_AOT_TEMP_NAME "4273fd1d-78b1-4674-9608-17e5409d0bba"
+
+// the leftover age, in seconds (see above). one per translation unit that
+// includes this header, deliberately: the header has no other place for state
+// (the tcc lock and the sweep flag are the same), and it only needs setting
+// where compiles happen
+static int64_t c_aot_leftover_max_age = 14 * 24 * 60 * 60;
+
+// sets the leftover age: private directories older than seconds are removed
+// by this process's sweep (see "temporary directories": the base directory is
+// shared, so the shortest one in use wins). keep it large: well above the
+// longest a compile could take (or be paused), or the sweep removes live
+// compiles' directories. call it before resolving: resolving's test compile
+// is the first compile, and sweeps.
+// it sets this translation unit's copy only: where several .c files include
+// this header, call it in each one that compiles (or compile from one). other
+// programs, and other versions of this library, may use other leftover ages
+// on the same base directory: intended, see above
+static inline void c_aot_set_leftover_max_age(int64_t seconds) {
+  c_aot_leftover_max_age = seconds < 0 ? 0 : seconds; // (-INT64_MIN would overflow)
+}
+
+// is a directory with timestamp t (seconds) older, either way, than the
+// leftover age?
+static bool c_aot_leftover(int64_t t, int64_t reference) {
+  int64_t diff = t - reference;
+  return diff > c_aot_leftover_max_age || diff < -c_aot_leftover_max_age;
+}
+
+// whether this process has swept yet (one flag per translation unit that
+// includes this header, which only means an extra sweep)
+static bool c_aot_swept = false;
+#ifdef _WIN32
+static SRWLOCK c_aot_sweep_mutex = SRWLOCK_INIT;
+#else
+static pthread_mutex_t c_aot_sweep_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+// true only the first time it is called
+static bool c_aot_sweep_first(void) {
+#ifdef _WIN32
+  AcquireSRWLockExclusive(&c_aot_sweep_mutex);
+#else
+  pthread_mutex_lock(&c_aot_sweep_mutex);
+#endif
+  bool first = !c_aot_swept;
+  c_aot_swept = true;
+#ifdef _WIN32
+  ReleaseSRWLockExclusive(&c_aot_sweep_mutex);
+#else
+  pthread_mutex_unlock(&c_aot_sweep_mutex);
+#endif
+  return first;
+}
+
+#ifdef _WIN32
+
+enum { C_AOT_PATH_MAX = 1024 };
+
+// removes everything in dir except the entry named keep (if not NULL), not
+// following links. depth bounds the recursion. errors are ignored: best effort
+static void c_aot_empty_dir(const char* dir, const char* keep, int depth) {
+  char pattern[C_AOT_PATH_MAX + 4];
+  if (snprintf(pattern, sizeof(pattern), "%s\\*", dir) >= (int)sizeof(pattern)) {
+    return;
+  }
+  WIN32_FIND_DATAA entry;
+  HANDLE find = FindFirstFileA(pattern, &entry);
+  if (find == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  do {
+    if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0 || (keep && _stricmp(entry.cFileName, keep) == 0)) {
+      continue;
+    }
+    char path[C_AOT_PATH_MAX + MAX_PATH + 2];
+    if (snprintf(path, sizeof(path), "%s\\%s", dir, entry.cFileName) >= (int)sizeof(path)) {
+      continue;
+    }
+    bool is_dir = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    bool is_link = (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (is_dir && !is_link && depth > 0) {
+      c_aot_empty_dir(path, NULL, depth - 1);
+    }
+    if (is_dir) {
+      RemoveDirectoryA(path); // a link: removes the link, not its target
+    } else {
+      DeleteFileA(path);
+    }
+  } while (FindNextFileA(find, &entry));
+  FindClose(find);
+}
+
+// removes the private directory dir, with everything in it. a loaded dll in
+// it can't be deleted, so then the directory stays (see "temporary
+// directories")
+static void c_aot_remove_private_dir(const char* dir) {
+  c_aot_empty_dir(dir, NULL, 16);
+  RemoveDirectoryA(dir);
+}
+
+// a FILETIME in seconds (since 1601)
+static int64_t c_aot_filetime_seconds(FILETIME time) {
+  uint64_t t = ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
+  return (int64_t)(t / 10000000u); // from 100 ns units
+}
+
+// when the directory dir was last written, in seconds (since 1601)
+static bool c_aot_dir_time(const char* dir, int64_t* seconds) {
+  WIN32_FILE_ATTRIBUTE_DATA info;
+  if (!GetFileAttributesExA(dir, GetFileExInfoStandard, &info)) {
+    return false;
+  }
+  *seconds = c_aot_filetime_seconds(info.ftLastWriteTime);
+  return true;
+}
+
+// malloc'd information about this process's token (TOKEN_USER, TOKEN_OWNER),
+// or NULL
+static void* c_aot_win_token_info(TOKEN_INFORMATION_CLASS what) {
+  HANDLE token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    return NULL;
+  }
+  DWORD size = 0;
+  GetTokenInformation(token, what, NULL, 0, &size); // fails, sets the size
+  void* info = size ? malloc(size) : NULL;
+  if (info && !GetTokenInformation(token, what, info, size, &size)) {
+    free(info);
+    info = NULL;
+  }
+  CloseHandle(token);
+  return info;
+}
+
+// may owner own the base directory? this user; the owner of what this
+// process creates (the administrators group, for an elevated administrator);
+// and the administrators group and the system, which can do anything anyway
+static bool c_aot_win_owner_ok(PSID owner, const TOKEN_USER* user, const TOKEN_OWNER* default_owner) {
+  if (EqualSid(owner, user->User.Sid) || (default_owner && EqualSid(owner, default_owner->Owner))) {
+    return true;
+  }
+  WELL_KNOWN_SID_TYPE trusted[] = {WinBuiltinAdministratorsSid, WinLocalSystemSid};
+  for (size_t i = 0; i < sizeof(trusted) / sizeof(trusted[0]); ++i) {
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD sid_size = sizeof(sid);
+    if (CreateWellKnownSid(trusted[i], NULL, sid, &sid_size) && EqualSid(owner, sid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// the base directory, %TEMP%\<C_AOT_TEMP_NAME>-<the user's sid> (made if
+// missing), into base. known and accepted: the name is long (about 80
+// characters), and paths here are limited to MAX_PATH, so a very long %TEMP%
+// (over about 130 characters) can make compiles fail for want of room. like
+// unix's <uid>, the sid gives each user one of their own, even if TMP / TEMP is
+// a shared directory. it is made private: only this user has access, and that
+// is inherited by everything in it. false (result set) if it can't be made,
+// isn't a directory (a link isn't), or someone else owns it
+static bool c_aot_base_dir(char* base, size_t size, struct c_aot_compile_result* result) {
+  char c_aot_errbuf[C_AOT_ERRBUF_SIZE];
+  char temp[C_AOT_PATH_MAX]; // ends with a backslash
+  // ansi, like every path here (see the windows notes at the top): a temp path
+  // outside the ansi code page fails here, though rust's GetTempPathW would
+  // work. known and accepted
+  DWORD n = GetTempPathA((DWORD)sizeof(temp), temp);
+  if (n == 0 || n >= sizeof(temp)) {
+    c_aot_set_err(result, "getting temp path: %s\n", C_AOT_ERRNO);
+    return false;
+  }
+  TOKEN_USER* user = c_aot_win_token_info(TokenUser);
+  TOKEN_OWNER* default_owner = c_aot_win_token_info(TokenOwner);
+  char* sid = NULL;
+  PSECURITY_DESCRIPTOR private_sd = NULL;
+  PSECURITY_DESCRIPTOR existing_sd = NULL;
+  HANDLE dir = INVALID_HANDLE_VALUE;
+  bool ok = false;
+  if (!user || !ConvertSidToStringSidA(user->User.Sid, &sid)) {
+    c_aot_set_err(result, "getting this user's sid: %s\n", C_AOT_ERRNO);
+    goto end;
+  }
+  if (snprintf(base, size, "%s" C_AOT_TEMP_NAME "-%s", temp, sid) >= (int)size) {
+    c_aot_set_err(result, "temp directory path too long (%s)\n", temp);
+    goto end;
+  }
+  {
+    // only this user, not inherited from TMP (P), and passed on to what's in it (OICI)
+    char sddl[256];
+    if (snprintf(sddl, sizeof(sddl), "D:P(A;OICI;FA;;;%s)", sid) >= (int)sizeof(sddl) ||
+        !ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &private_sd, NULL)) {
+      c_aot_set_err(result, "making a private security descriptor: %s\n", C_AOT_ERRNO);
+      goto end;
+    }
+    SECURITY_ATTRIBUTES attributes;
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = private_sd;
+    attributes.bInheritHandle = FALSE;
+    if (!CreateDirectoryA(base, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
+      c_aot_set_err(result, "creating directory \"%s\": %s\n", base, C_AOT_ERRNO);
+      goto end;
+    }
+  }
+  // what is there now: a real directory (not a link), with a trusted owner
+  dir = CreateFileA(base, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  BY_HANDLE_FILE_INFORMATION info;
+  PSID owner = NULL;
+  PACL existing_dacl = NULL;
+  if (dir == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(dir, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+      GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &existing_dacl, NULL,
+                      &existing_sd) != ERROR_SUCCESS ||
+      !c_aot_win_owner_ok(owner, user, default_owner)) {
+    c_aot_set_err(result, "\"%s\" must be a directory (not a file or a link) owned by this user\n", base);
+    goto end;
+  }
+  {
+    // private whatever made it, not only when made here: something else may
+    // have, with what it inherited from TMP. (directories made in it from now
+    // on inherit this.) only when it isn't already: setting it walks
+    // everything in the directory, to pass it on
+    PACL dacl = NULL;
+    BOOL present = FALSE, defaulted = FALSE;
+    DWORD rc = ERROR_INVALID_SECURITY_DESCR;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (GetSecurityDescriptorDacl(private_sd, &present, &dacl, &defaulted)) {
+      bool already = dacl && existing_dacl && GetSecurityDescriptorControl(existing_sd, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+                     existing_dacl->AclSize == dacl->AclSize && memcmp(existing_dacl, dacl, dacl->AclSize) == 0;
+      rc = already ? ERROR_SUCCESS
+                   : SetSecurityInfo(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, dacl, NULL);
+    }
+    if (rc != ERROR_SUCCESS) {
+      SetLastError(rc); // SetSecurityInfo returns its error, for C_AOT_ERRNO
+      c_aot_set_err(result, "making \"%s\" private: %s\n", base, C_AOT_ERRNO);
+      goto end;
+    }
+  }
+  ok = true;
+end:
+  if (dir != INVALID_HANDLE_VALUE) CloseHandle(dir);
+  if (existing_sd) LocalFree(existing_sd);
+  if (private_sd) LocalFree(private_sd);
+  if (sid) LocalFree(sid);
+  free(user);
+  free(default_owner);
+  return ok;
+}
+
+// makes a fresh private directory in base (its path into dir). false (result
+// set) if it can't
+static bool c_aot_private_dir(const char* base, char* dir, size_t size, struct c_aot_compile_result* result) {
+  char c_aot_errbuf[C_AOT_ERRBUF_SIZE];
+  static volatile LONG counter = 0;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    LARGE_INTEGER ticks;
+    QueryPerformanceCounter(&ticks);
+    unsigned long unique = (unsigned long)InterlockedIncrement(&counter);
+    if (snprintf(dir, size, "%s\\%lx.%lx.%llx", base, (unsigned long)GetCurrentProcessId(), unique, (unsigned long long)ticks.QuadPart) >= (int)size) {
+      c_aot_set_err(result, "temp directory path too long (%s)\n", base);
+      return false;
+    }
+    if (CreateDirectoryA(dir, NULL)) {
+      return true;
+    }
+    if (GetLastError() != ERROR_ALREADY_EXISTS) {
+      c_aot_set_err(result, "creating temp directory in \"%s\": %s\n", base, C_AOT_ERRNO);
+      return false;
+    }
+  }
+  c_aot_set_err(result, "creating temp directory in \"%s\": names kept colliding\n", base);
+  return false;
+}
+
+// the sweep (see above): removes the private directories in base older than
+// the leftover age. reference: the timestamp of the private directory just
+// made. errors are ignored: whatever is left is for a later sweep
+static void c_aot_sweep(const char* base, int64_t reference) {
+  char pattern[C_AOT_PATH_MAX + 4];
+  if (snprintf(pattern, sizeof(pattern), "%s\\*", base) >= (int)sizeof(pattern)) {
+    return;
+  }
+  WIN32_FIND_DATAA entry;
+  HANDLE find = FindFirstFileA(pattern, &entry);
+  if (find == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  do {
+    bool is_dir = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    bool is_link = (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (!is_dir || is_link || strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0 ||
+        !c_aot_leftover(c_aot_filetime_seconds(entry.ftLastWriteTime), reference)) {
+      continue;
+    }
+    char path[C_AOT_PATH_MAX + MAX_PATH + 2];
+    if (snprintf(path, sizeof(path), "%s\\%s", base, entry.cFileName) >= (int)sizeof(path)) {
+      continue;
+    }
+    // a live one holds only its loaded dll, which can't be deleted: then this
+    // fails, and leaves it be
+    c_aot_remove_private_dir(path);
+  } while (FindNextFileA(find, &entry));
+  FindClose(find);
+}
+
+#else // !_WIN32
+
+// the directory the base directory goes in (into buf, which it returns, or
+// a constant string): with use_shm (C_AOT_USE_SHM), shm (/dev/shm, a memory
+// file system) if it is a writable directory, even if TMPDIR is set. else,
+// and where shm isn't usable (aws lambda has no /dev/shm), the system's temp
+// directory, found as rust's std::env::temp_dir() does, so that the rust
+// crate finds the same one: TMPDIR if set (and not empty, unlike std); else,
+// on apple systems, the per-user temp directory (confstr
+// _CS_DARWIN_USER_TEMP_DIR); else /data/local/tmp on android, /tmp elsewhere.
+// known and accepted: where /dev/shm is the only writable directory (a
+// container with a read-only root file system), that takes TMPDIR=/dev/shm or
+// C_AOT_USE_SHM; it isn't found on its own
+static const char* c_aot_temp_root(bool use_shm, const char* shm, char* buf, size_t size) {
+  if (use_shm && c_aot_is_writable_dir(shm)) {
+    return shm;
+  }
+  const char* root = c_aot_getenv("TMPDIR");
+  if (root && root[0]) {
+    return root;
+  }
+#if defined(__APPLE__)
+  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, size);
+  if (n > 0 && n <= size) {
+    return buf;
+  }
+#else
+  (void)buf;
+  (void)size;
+#endif
+#if defined(__ANDROID__)
+  return "/data/local/tmp";
+#else
+  return "/tmp";
+#endif
+}
+
+// when the directory dir was last written, in seconds. false if that can't
+// be read (stat fails with EOVERFLOW for a 32-bit time_t after 2038)
+static bool c_aot_dir_time(const char* dir, int64_t* seconds) {
+  struct stat st;
+  if (stat(dir, &st) != 0) {
+    return false;
+  }
+  *seconds = (int64_t)st.st_mtime;
+  return true;
+}
+
+// the base directory, <root>/<C_AOT_TEMP_NAME>-<uid> (made if missing), into
+// base. false (result set) if it can't be made, or isn't a real directory
+// owned by this user and private to it. known and accepted: a TMPDIR on a
+// file system that keeps no unix owners or modes (vfat, exfat, wsl's
+// /mnt/c, some smb mounts) always fails this, so it isn't supported. nor is a
+// TMPDIR others can rename in (world-writable without the sticky bit, which
+// /tmp always has): the private directory is then made in the checked base
+// directory by its path, which someone else could swap for a link meanwhile
+static bool c_aot_base_dir(const char* root, char* base, size_t size, struct c_aot_compile_result* result) {
+  const char* sep = root[strlen(root) - 1] == '/' ? "" : "/";
+  if (snprintf(base, size, "%s%s" C_AOT_TEMP_NAME "-%lu", root, sep, (unsigned long)geteuid()) >= (int)size) {
+    c_aot_set_err(result, "temp directory path too long (%s)\n", root);
+    return false;
+  }
+  if (mkdir(base, 0700) == -1 && errno != EEXIST) {
+    c_aot_set_err(result, "creating directory \"%s\": %s\n", base, C_AOT_ERRNO);
+    return false;
+  }
+  int fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat st;
+  bool ok = fd != -1 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 077) == 0;
+  if (fd != -1) close(fd);
+  if (!ok) {
+    c_aot_set_err(result, "\"%s\" must be a directory (not a link) owned by this user and private to it (mode 0700)\n", base);
+    return false;
+  }
+  return true;
+}
+
+// makes a fresh private directory in base (its path into dir). false (result
+// set) if it can't
+static bool c_aot_private_dir(const char* base, char* dir, size_t size, struct c_aot_compile_result* result) {
+  if (snprintf(dir, size, "%s/XXXXXX", base) >= (int)size) {
+    c_aot_set_err(result, "temp directory path too long (%s)\n", base);
+    return false;
+  }
+  if (!mkdtemp(dir)) { // creates it 0700
+    c_aot_set_err(result, "creating temp directory in \"%s\": %s\n", base, C_AOT_ERRNO);
+    return false;
+  }
+  return true;
+}
+
+// the sweep (see above): removes the private directories in base older than
+// the leftover age. reference: the timestamp of the private directory just
+// made. errors are ignored: whatever is left is for a later sweep. known and
+// accepted: what can't be removed (a subdirectory the compiler left without
+// write permission, or nested deeper than 16) stays, and every sweep tries
+// again; compilers don't leave such things
+static void c_aot_sweep(const char* base, int64_t reference) {
+  int base_fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (base_fd == -1) {
+    return;
+  }
+  DIR* d = fdopendir(base_fd);
+  if (!d) {
+    close(base_fd);
+    return;
+  }
+  struct dirent* entry;
+  while ((entry = readdir(d)) != NULL) {
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+      continue;
+    }
+    // only a real directory: O_NOFOLLOW refuses a link
+    int fd = openat(dirfd(d), entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+      continue;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_uid == geteuid() && c_aot_leftover((int64_t)st.st_mtime, reference)) {
+      c_aot_empty_dir_fd(fd, 16); // closes fd
+      unlinkat(dirfd(d), entry->d_name, AT_REMOVEDIR);
+    } else {
+      close(fd);
+    }
+  }
+  closedir(d); // closes base_fd
+}
+
+#endif // _WIN32
 
 // ============================ executables ==============================
 
@@ -622,27 +1192,102 @@ static void c_aot_remove_dir(const char* dir) {
 // c_aot_compile for the rest. the platform specific part:
 #ifdef _WIN32
 
-enum { C_AOT_PATH_MAX = 1024 };
+// is entry ("NAME=value") the variable name? case-insensitive, as windows is
+static bool c_aot_win_env_is(const wchar_t* entry, const wchar_t* name) {
+  size_t len = wcslen(name);
+  return _wcsnicmp(entry, name, len) == 0 && entry[len] == L'=';
+}
 
-// removes dir and the files in it. errors are ignored: best effort
-static void c_aot_remove_dir(const char* dir) {
-  char pattern[C_AOT_PATH_MAX + 4];
-  if (snprintf(pattern, sizeof(pattern), "%s\\*", dir) < (int)sizeof(pattern)) {
-    WIN32_FIND_DATAA entry;
-    HANDLE find = FindFirstFileA(pattern, &entry);
-    if (find != INVALID_HANDLE_VALUE) {
-      do {
-        if (strcmp(entry.cFileName, ".") != 0 && strcmp(entry.cFileName, "..") != 0) {
-          char path[C_AOT_PATH_MAX + MAX_PATH + 2];
-          if (snprintf(path, sizeof(path), "%s\\%s", dir, entry.cFileName) < (int)sizeof(path)) {
-            DeleteFileA(path);
-          }
-        }
-      } while (FindNextFileA(find, &entry));
-      FindClose(find);
+// the length of an environment entry's name ("NAME=value"; a name may start
+// with '=', as the "=C:=C:\\dir" entries do)
+static size_t c_aot_win_env_name_len(const wchar_t* entry) {
+  const wchar_t* equals = wcschr(entry + 1, L'=');
+  return equals ? (size_t)(equals - entry) : wcslen(entry);
+}
+
+// qsort order for environment entries: by name, case-insensitively and by
+// code unit, as windows documents for an environment block
+static int c_aot_win_env_compare(const void* a, const void* b) {
+  const wchar_t* x = *(const wchar_t* const*)a;
+  const wchar_t* y = *(const wchar_t* const*)b;
+  int order = CompareStringOrdinal(x, (int)c_aot_win_env_name_len(x), y, (int)c_aot_win_env_name_len(y), TRUE);
+  return order - CSTR_EQUAL; // CSTR_LESS_THAN, CSTR_EQUAL, CSTR_GREATER: 1, 2, 3
+}
+
+// a copy of the environment block with TMP, TEMP and TMPDIR all set to dir,
+// for CreateProcess with CREATE_UNICODE_ENVIRONMENT: the compiler's temporary
+// files then go there (gcc's driver reads TMPDIR first, then TMP, then TEMP;
+// others GetTempPath, which reads TMP, then TEMP). in utf-16, as windows keeps
+// it, so that no variable is changed by a trip through the ansi code page,
+// and sorted by name, as windows documents. malloc'd, NULL if out of memory
+// (or dir can't be converted)
+static wchar_t* c_aot_win_environ_with_tmp(const char* dir) {
+  static const wchar_t* const names[] = {L"TMP", L"TEMP", L"TMPDIR"};
+  enum { num_names = sizeof(names) / sizeof(names[0]) };
+  // dir comes from the *A file functions, which use the oem code page if the
+  // program switched them with SetFileApisToOEM
+  UINT code_page = AreFileApisANSI() ? CP_ACP : CP_OEMCP;
+  int dir_len = MultiByteToWideChar(code_page, 0, dir, -1, NULL, 0); // with the NUL
+  if (dir_len <= 0) {
+    return NULL;
+  }
+  wchar_t* env = GetEnvironmentStringsW();
+  if (!env) {
+    return NULL; // not a block with only the three: the compiler needs PATH and the rest
+  }
+  size_t count = num_names; // entries in the result
+  size_t size = 1;          // wchar_ts in the result, with the final NUL
+  if (env) {
+    for (const wchar_t* entry = env; *entry; entry += wcslen(entry) + 1) {
+      ++count;
+      size += wcslen(entry) + 1;
     }
   }
-  RemoveDirectoryA(dir);
+  for (int i = 0; i < num_names; ++i) {
+    size += wcslen(names[i]) + 1 + (size_t)dir_len;
+  }
+  // the list of entries, and after it the new entries, in one allocation
+  wchar_t** list = malloc(count * sizeof(*list) + size * sizeof(wchar_t));
+  wchar_t* block = NULL;
+  if (list) {
+    wchar_t* added = (wchar_t*)(list + count);
+    size_t n = 0;
+    for (int i = 0; i < num_names; ++i) {
+      list[n++] = added;
+      size_t len = wcslen(names[i]);
+      memcpy(added, names[i], len * sizeof(wchar_t));
+      added += len;
+      *added++ = L'=';
+      MultiByteToWideChar(code_page, 0, dir, -1, added, dir_len); // with its NUL
+      added += dir_len;
+    }
+    if (env) {
+      for (wchar_t* entry = env; *entry; entry += wcslen(entry) + 1) {
+        bool replaced = false;
+        for (int i = 0; i < num_names; ++i) {
+          replaced = replaced || c_aot_win_env_is(entry, names[i]);
+        }
+        if (!replaced) {
+          list[n++] = entry;
+        }
+      }
+    }
+    qsort(list, n, sizeof(*list), c_aot_win_env_compare);
+    // the result goes into a fresh allocation (the list lives in this one)
+    block = malloc(size * sizeof(wchar_t));
+    if (block) {
+      wchar_t* out = block;
+      for (size_t i = 0; i < n; ++i) {
+        size_t len = wcslen(list[i]) + 1;
+        memcpy(out, list[i], len * sizeof(wchar_t));
+        out += len;
+      }
+      *out = L'\0'; // the block ends with an empty entry
+    }
+    free(list);
+  }
+  if (env) FreeEnvironmentStringsW(env);
+  return block;
 }
 
 // appends arg to out, quoted so that CommandLineToArgvW / the msvc crt parse
@@ -693,49 +1338,42 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   HANDLE nul = INVALID_HANDLE_VALUE;      // compiler's stdout
   HANDLE err_read = INVALID_HANDLE_VALUE; // compiler's stderr
   HANDLE err_write = INVALID_HANDLE_VALUE;
-  HANDLE lib_file = INVALID_HANDLE_VALUE; // the library, once compiled
   PROCESS_INFORMATION process;
   memset(&process, 0, sizeof(process));
   bool started = false; // process.hProcess is valid and unwaited
   LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
   bool attrs_init = false;
   char* command_line = NULL;
-  char tmp_dir[C_AOT_PATH_MAX]; // private temp directory
-  bool tmp_dir_made = false;
-  bool keep_tmp_dir = false; // the loaded library still lives in it
+  wchar_t* env_block = NULL; // the compiler's environment: ours, with TMP / TEMP / TMPDIR set
+  char base[C_AOT_PATH_MAX];    // the per-user base directory, see "temporary directories"
+  char tmp_dir[C_AOT_PATH_MAX]; // the private directory, also the compiler's TMP
+  bool tmp_dir_made = false;    // while this function owns tmp_dir
   char src_path[C_AOT_PATH_MAX + 16];
   char lib_path[C_AOT_PATH_MAX + 16];
 
-  {
-    char base[C_AOT_PATH_MAX]; // ends with a backslash
-    DWORD n = GetTempPathA((DWORD)sizeof(base), base);
-    if (n == 0 || n >= sizeof(base)) {
-      c_aot_set_err(&result, "getting temp path: %s\n", C_AOT_ERRNO);
-      goto end;
+  if (!c_aot_base_dir(base, sizeof(base), &result)) {
+    goto end;
+  }
+  if (!c_aot_private_dir(base, tmp_dir, sizeof(tmp_dir), &result)) {
+    goto end;
+  }
+  tmp_dir_made = true;
+  if (c_aot_sweep_first()) {
+    int64_t reference;
+    if (c_aot_dir_time(tmp_dir, &reference)) {
+      c_aot_sweep(base, reference);
     }
-    static volatile LONG counter = 0;
-    for (int attempt = 0; attempt < 100 && !tmp_dir_made; ++attempt) {
-      LARGE_INTEGER ticks;
-      QueryPerformanceCounter(&ticks);
-      unsigned long unique = (unsigned long)InterlockedIncrement(&counter);
-      int len = snprintf(tmp_dir, sizeof(tmp_dir), "%sc_aot_compile.%lx.%lx.%llx", base, (unsigned long)GetCurrentProcessId(), unique, (unsigned long long)ticks.QuadPart);
-      if (len < 0 || len >= (int)sizeof(tmp_dir)) {
-        c_aot_set_err(&result, "temp directory path too long (%s)\n", base);
-        goto end;
-      }
-      if (CreateDirectoryA(tmp_dir, NULL)) {
-        tmp_dir_made = true;
-      } else if (GetLastError() != ERROR_ALREADY_EXISTS) {
-        c_aot_set_err(&result, "creating temp directory in \"%s\": %s\n", base, C_AOT_ERRNO);
-        goto end;
-      }
-    }
-    if (!tmp_dir_made) {
-      c_aot_set_err(&result, "creating temp directory in \"%s\": names kept colliding\n", base);
-      goto end;
-    }
-    snprintf(src_path, sizeof(src_path), "%s\\src.c", tmp_dir);
-    snprintf(lib_path, sizeof(lib_path), "%s\\lib.dll", tmp_dir);
+  }
+  snprintf(src_path, sizeof(src_path), "%s\\src.c", tmp_dir);
+  snprintf(lib_path, sizeof(lib_path), "%s\\lib.dll", tmp_dir);
+
+  // the compiler's own temporary files (gcc's driver makes some even with
+  // -pipe) go in the private directory, so they are removed with it even
+  // when the compiler doesn't remove them itself (it crashed, or was killed)
+  env_block = c_aot_win_environ_with_tmp(tmp_dir);
+  if (!env_block) {
+    c_aot_set_err(&result, "copying the environment for the compiler: %s\n", C_AOT_ERRNO);
+    goto end;
   }
 
   // command line: 9 fixed + extras
@@ -773,9 +1411,10 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   inheritable.lpSecurityDescriptor = NULL;
   inheritable.bInheritHandle = TRUE;
 
-  // source -> file, deleted when closed (the child's copy of the handle too),
-  // which becomes the compiler's stdin
-  src = CreateFileA(src_path, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inheritable, CREATE_NEW,
+  // source -> a file in tmp_dir, which becomes the compiler's stdin. deleted
+  // when its last handle closes (the compiler's too), so a crash doesn't
+  // leave the source on disk until the sweep
+  src = CreateFileA(src_path, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, &inheritable, CREATE_NEW,
                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
   if (src == INVALID_HANDLE_VALUE) {
     c_aot_set_err(&result, "creating source file: %s\n", C_AOT_ERRNO);
@@ -845,7 +1484,9 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     info.lpAttributeList = attrs;
     // the program is searched in PATH (and the application / current directory
     // first: prefer an absolute path)
-    if (!CreateProcessA(NULL, command_line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, NULL, NULL, &info.StartupInfo, &process)) {
+    if (!CreateProcessA(NULL, command_line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env_block,
+                        NULL, &info.StartupInfo,
+                        &process)) {
       c_aot_set_err(&result, "starting compiler \"%s\": %s\n", c_compiler, C_AOT_ERRNO);
       goto end;
     }
@@ -893,6 +1534,13 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   CloseHandle(process.hProcess);
   process.hProcess = NULL;
   started = false;
+  // the compiler is done: delete all but the library now (the source, and
+  // what the compiler made besides, such as the import library lib.lib and
+  // lib.exp that msvc style linkers write), so that while the library is
+  // loaded its directory holds only the library
+  CloseHandle(src);
+  src = INVALID_HANDLE_VALUE;
+  c_aot_empty_dir(tmp_dir, "lib.dll", 16);
 
   if (exit_code != 0) {
     c_aot_set_err(&result, "compiler \"%s\" exited with code %lu. stderr:\n%.*s%s", c_compiler, (unsigned long)exit_code, (int)stderr_size, stderr_buf,
@@ -900,25 +1548,27 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     goto end;
   }
 
-  // a loaded dll can't be deleted: hold it open delete-on-close instead, so
-  // it goes away once it's unloaded and this handle is closed
-  lib_file = CreateFileA(lib_path, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE,
-                         NULL);
-  if (lib_file == INVALID_HANDLE_VALUE) {
-    c_aot_set_err(&result, "opening library: %s\n", C_AOT_ERRNO);
-    goto end;
-  }
-
   {
-    HMODULE handle = LoadLibraryA(lib_path); // random directory, so unique
+    // delete-on-close, before loading: windows then deletes the dll once it
+    // is unloaded and this handle closed, by destroy, and usually when the
+    // process ends too (see c_aot_code_library.file)
+    HANDLE lib_file = CreateFileA(lib_path, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE,
+                                  NULL);
+    if (lib_file == INVALID_HANDLE_VALUE) {
+      c_aot_set_err(&result, "opening library: %s\n", C_AOT_ERRNO);
+      goto end;
+    }
+    HMODULE handle = LoadLibraryA(lib_path); // in a fresh directory, so a unique path
     if (!handle) {
       c_aot_set_err(&result, "LoadLibrary: %s\n", C_AOT_ERRNO);
+      CloseHandle(lib_file);
       goto end;
     }
     size_t dir_size = strlen(tmp_dir) + 1;
     char* dir_copy = malloc(dir_size);
     if (!dir_copy) {
       FreeLibrary(handle);
+      CloseHandle(lib_file);
       c_aot_set_err(&result, "out of memory\n");
       goto end;
     }
@@ -926,10 +1576,10 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     result.type = C_AOT_COMPILE_OK;
     result.value.code.type = C_AOT_CODE_LIBRARY;
     result.value.code.value.library.handle = (void*)handle;
-    result.value.code.value.library.file = (void*)lib_file; // ownership moves to the result
-    result.value.code.value.library.tmp_dir = dir_copy;
-    lib_file = INVALID_HANDLE_VALUE;
-    keep_tmp_dir = true;
+    // the directory and the file move to the result: a loaded dll can't be deleted
+    result.value.code.value.library.dir = dir_copy;
+    result.value.code.value.library.file = (void*)lib_file;
+    tmp_dir_made = false;
   }
 
 end:
@@ -939,7 +1589,6 @@ end:
   if (err_write != INVALID_HANDLE_VALUE) CloseHandle(err_write);
   if (src != INVALID_HANDLE_VALUE) CloseHandle(src);
   if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-  if (lib_file != INVALID_HANDLE_VALUE) CloseHandle(lib_file);
   if (started) {
     WaitForSingleObject(process.hProcess, INFINITE);
     CloseHandle(process.hProcess);
@@ -952,9 +1601,10 @@ end:
   }
   free(attrs);
   free(command_line);
+  free(env_block);
   // after the wait, so the compiler can't still be writing into it
-  if (tmp_dir_made && !keep_tmp_dir) {
-    c_aot_remove_dir(tmp_dir);
+  if (tmp_dir_made) {
+    c_aot_remove_private_dir(tmp_dir);
   }
   return result;
 }
@@ -1014,60 +1664,82 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   int lib_fd = -1;            // the library, once compiled
   int err_pipe[2] = {-1, -1}; // compiler's stderr
   char** argv = NULL;
-  char** envp = NULL; // the child's environment, if it isn't ours
+  char** envp = NULL; // the child's environment: ours, with TMPDIR set
   pid_t pid = 0; // nonzero while the child is unreaped
   posix_spawn_file_actions_t actions;
   bool actions_init = false;
   int rc;
-  char tmp_dir[PATH_MAX]; // private temp directory, removed at the end
+  char base[PATH_MAX];     // the per-user base directory, see "temporary directories"
+  char tmp_dir[PATH_MAX];  // the private directory (the compiler's TMPDIR), removed at the end
   bool tmp_dir_made = false;
-  char src_path[PATH_MAX]; // inside tmp_dir
-  char lib_path[PATH_MAX]; // inside tmp_dir, or what the compiler is told to write to
+  char src_path[PATH_MAX]; // in tmp_dir (without memory files)
+  char lib_path[PATH_MAX]; // what the compiler is told to write to
 
   // linux: the source and the library are memory files, so neither touches
   // disk. the compiler writes the library to its stdout, a memory file, by
-  // the path /dev/fd/1. (what a compiler itself writes to TMPDIR is its own
-  // business.) elsewhere, or if the kernel has no memory files, a private
-  // temp directory holds them
-  bool in_memory = false;
+  // the path /dev/fd/1. they are required: if the system has none, compiling
+  // fails (and resolving moves on to the next candidate) rather than write
+  // files. elsewhere, or with C_AOT_NO_MEMORY_FILES, they are files in the
+  // private directory
+#ifdef C_AOT_MEMORY_FILES
+  const bool in_memory = true;
+#else
+  const bool in_memory = false;
+#endif
   int mem_lib_fd = -1; // the library's memory file, the compiler's stdout
 #ifdef C_AOT_MEMORY_FILES
   src_fd = c_aot_fd_high(c_aot_memfd("c_aot_source"));
-  mem_lib_fd = c_aot_fd_high(c_aot_memfd("c_aot_library"));
-  in_memory = src_fd != -1 && mem_lib_fd != -1 && access("/dev/fd/0", F_OK) == 0;
-  if (!in_memory) {
-    if (src_fd != -1) close(src_fd);
-    if (mem_lib_fd != -1) close(mem_lib_fd);
-    src_fd = mem_lib_fd = -1;
+  if (src_fd != -1) {
+    mem_lib_fd = c_aot_fd_high(c_aot_memfd("c_aot_library"));
+  }
+  if (src_fd == -1 || mem_lib_fd == -1) {
+    c_aot_set_err(&result, "creating memory files: %s (define C_AOT_NO_MEMORY_FILES to use files)\n", C_AOT_ERRNO);
+    goto end;
+  }
+  {
+    // the compiler writes through /dev/fd/1: check /dev/fd with a memory file
+    // just made (not /dev/fd/0, which is missing if this process closed stdin)
+    char fd_path[32];
+    snprintf(fd_path, sizeof(fd_path), "/dev/fd/%d", src_fd);
+    if (access(fd_path, F_OK) != 0) {
+      c_aot_set_err(&result, "memory files need /dev/fd, which is missing (define C_AOT_NO_MEMORY_FILES to use files)\n");
+      goto end;
+    }
   }
 #endif
 
-  if (in_memory) {
-    snprintf(lib_path, sizeof(lib_path), "/dev/fd/1");
-  } else {
-    const char* base = c_aot_getenv("TMPDIR");
-    if (!base || !base[0]) {
-      base = "/tmp";
-    }
-    size_t len = strlen(base);
-    const char* sep = base[len - 1] == '/' ? "" : "/";
-    // the XXXXXX is replaced by mkdtemp, same length. lib_path is the longest
-    if (snprintf(lib_path, sizeof(lib_path), "%s%sc_aot_compile.XXXXXX/lib.so", base, sep) >= (int)sizeof(lib_path)) {
-      c_aot_set_err(&result, "temp directory path too long (TMPDIR=%s)\n", base);
+  {
+    // memory files or not, a compile needs this writable directory: it is the
+    // compiler's TMPDIR, and gcc and clang write their object file there
+    // anyway. so there is deliberately no route without one, even where only
+    // the source and library would have been in memory
+#ifdef C_AOT_SHM
+    const bool use_shm = true;
+#else
+    const bool use_shm = false;
+#endif
+    char root_buf[PATH_MAX];
+    const char* root = c_aot_temp_root(use_shm, "/dev/shm", root_buf, sizeof(root_buf));
+    if (!c_aot_base_dir(root, base, sizeof(base), &result)) {
       goto end;
     }
-    snprintf(tmp_dir, sizeof(tmp_dir), "%s%sc_aot_compile.XXXXXX", base, sep);
-    if (!mkdtemp(tmp_dir)) { // creates it 0700
-      c_aot_set_err(&result, "creating temp directory in \"%s\": %s\n", base, C_AOT_ERRNO);
+    if (!c_aot_private_dir(base, tmp_dir, sizeof(tmp_dir), &result)) {
       goto end;
     }
     tmp_dir_made = true;
-    // the length check above guarantees tmp_dir + "/lib.so" (the longest) fits
-    size_t dir_len = strlen(tmp_dir);
-    memcpy(src_path, tmp_dir, dir_len);
-    memcpy(src_path + dir_len, "/src.c", sizeof("/src.c"));
-    memcpy(lib_path, tmp_dir, dir_len);
-    memcpy(lib_path + dir_len, "/lib.so", sizeof("/lib.so"));
+    if (c_aot_sweep_first()) {
+      int64_t reference;
+      if (c_aot_dir_time(tmp_dir, &reference)) {
+        c_aot_sweep(base, reference);
+      }
+    }
+    if (in_memory) {
+      snprintf(lib_path, sizeof(lib_path), "/dev/fd/1");
+    } else if (snprintf(src_path, sizeof(src_path), "%s/src.c", tmp_dir) >= (int)sizeof(src_path) ||
+               snprintf(lib_path, sizeof(lib_path), "%s/lib.so", tmp_dir) >= (int)sizeof(lib_path)) {
+      c_aot_set_err(&result, "temp directory path too long (%s)\n", tmp_dir);
+      goto end;
+    }
   }
 
   // argv: 10 fixed + extras + NULL
@@ -1095,7 +1767,7 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   }
   argv[10 + num_extra] = NULL;
 
-  // source -> a file (in memory, or unlinked at once), which becomes the
+  // source -> a memory file, or a file in tmp_dir, which becomes the
   // compiler's stdin
   if (!in_memory) {
     src_fd = c_aot_fd_high(open(src_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
@@ -1103,7 +1775,7 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
       c_aot_set_err(&result, "creating source file: %s\n", C_AOT_ERRNO);
       goto end;
     }
-    unlink(src_path);
+    unlink(src_path); // at once: a crash then doesn't leave the source on disk until the sweep
   }
   if (!c_aot_write_all(src_fd, source, source_size) || lseek(src_fd, 0, SEEK_SET) == -1) {
     c_aot_set_err(&result, "writing source: %s\n", C_AOT_ERRNO);
@@ -1143,28 +1815,25 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     goto end;
   }
 
-  // the compiler's own temporary files (gcc leaves intermediate files even with
-  // -pipe) go where TMPDIR says. with a temp directory, that is the private
-  // directory, so they are contained and removed with it. with memory files
-  // (linux), it is /dev/shm, a memory file system, even if the caller set
-  // TMPDIR: the point of memory files is to stay off disk
-  const char* child_tmpdir = NULL;
-  if (in_memory) {
-    if (c_aot_is_writable_dir("/dev/shm")) {
-      child_tmpdir = "/dev/shm";
-    }
-  } else {
-    child_tmpdir = tmp_dir;
-  }
-  if (child_tmpdir) {
-    envp = c_aot_environ_with("TMPDIR", child_tmpdir);
-    if (!envp) {
-      c_aot_set_err(&result, "out of memory\n");
-      goto end;
-    }
+  // the compiler's own temporary files (gcc's driver makes some even with
+  // -pipe) go where TMPDIR says: the private directory, so they are removed
+  // with it even when the compiler doesn't remove them itself (it crashed, or
+  // was killed)
+  envp = c_aot_environ_with("TMPDIR", tmp_dir);
+  if (!envp) {
+    c_aot_set_err(&result, "out of memory\n");
+    goto end;
   }
 
-  if ((rc = posix_spawnp(&pid, c_compiler, &actions, NULL, argv, envp ? envp : c_aot_environ())) != 0) {
+  // ETXTBSY: the compiler is a file some process still has open for writing,
+  // such as a script just written while another thread started a program
+  // (whose child holds a copy of the write handle until it execs). that
+  // passes within moments, so retry for a while (half a second at most)
+  for (int busy = 0; (rc = posix_spawnp(&pid, c_compiler, &actions, NULL, argv, envp)) == ETXTBSY && busy < 50; ++busy) {
+    struct timespec pause = {0, 10 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+  }
+  if (rc != 0) {
     pid = 0; // not started
     errno = rc;
     c_aot_set_err(&result, "starting compiler \"%s\": %s\n", c_compiler, C_AOT_ERRNO);
@@ -1208,6 +1877,11 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     waited = waitpid(pid, &status, 0);
   } while (waited == -1 && errno == EINTR);
   pid = 0; // reaped (or can't be, e.g. ECHILD)
+  // waitpid only fails (ECHILD) when the compiler was already reaped by
+  // someone else: SIGCHLD ignored (the kernel reaps, and waitpid first waits
+  // for it to exit), or another thread's waitpid(-1). either way it has
+  // exited, so removing tmp_dir below can't pull it out from under a
+  // compiler that is still running
   if (waited == -1) {
     c_aot_set_err(&result, "waitpid: %s\n", C_AOT_ERRNO);
     goto end;
@@ -1282,7 +1956,7 @@ end:
     posix_spawn_file_actions_destroy(&actions);
   }
   // after waitpid, so the compiler can't still be writing into it. a loaded
-  // library stays mapped (and code_fd open), so removing its file is fine
+  // library stays mapped (and its fd open), so removing its file is fine
   if (tmp_dir_made) {
     c_aot_remove_dir(tmp_dir);
   }
@@ -1724,18 +2398,19 @@ enum { C_AOT_PRESET_CANDIDATES_MAX = 12 };
 // compiled code in memory matters most, then speed. writes them to out (room for
 // C_AOT_PRESET_CANDIDATES_MAX) and returns how many. it is a priority, not a
 // guarantee: where only a compiler program that writes temporary files exists
-// (macos or windows without a libtcc) that program is still used, last. what
-// writes nothing: libtcc, and on linux the compilers below, whose source and
-// library are memory files and whose own temporary files go to /dev/shm. the
-// order:
-// - linux: $CC, then cc, gcc, clang (their source and library are memory
-//   files: nothing touches disk), then your bundled libtcc and the system's as the
-//   fallback, then tcc as a program, last.
-// - elsewhere (macos, windows, other unix): your bundled libtcc and the system's first
-//   (the only option that never touches disk there), then tcc as a program (it compiles
-//   fastest), then $CC, then cc, gcc, clang (windows: gcc, clang, cc).
-// - with C_AOT_NO_MEMORY_FILES on linux: as "elsewhere", except that tcc as a
-//   program stays last, as on linux.
+// that program is still used, last. what writes nothing to disk: libtcc, and,
+// on linux with C_AOT_USE_SHM, the compilers below, whose source and library
+// are memory files (or files in /dev/shm) and whose own temporary files go in
+// a private directory in /dev/shm. the order:
+// - linux with C_AOT_USE_SHM: $CC, then cc, gcc, clang (nothing touches disk),
+//   then your bundled libtcc and the system's as the fallback, then tcc as a
+//   program, last.
+// - everywhere else (linux by default, macos, windows, other unix): your
+//   bundled libtcc and the system's first (the only option that never touches
+//   disk there), then tcc as a program (it compiles fastest; last on linux),
+//   then $CC, then cc, gcc, clang (windows: gcc, clang, cc). on linux by
+//   default the compilers' source and library are memory files, but their own
+//   temporary files are on disk.
 // why tcc as a program is last on linux: a tcc older than mob@772dc70d
 // (2026-11-26; that includes 0.9.27, the last release, and so most installed
 // ones) builds libraries with no PT_GNU_STACK header, which the loader reads as
@@ -1761,8 +2436,10 @@ static inline size_t c_aot_memory_first_candidates(struct c_aot_candidate* out, 
   static const char system_tcc[] = "libtcc.so";
 #endif
   size_t n = 0;
-#ifdef C_AOT_MEMORY_FILES
-  // the system compilers keep nothing on disk: they come first
+#ifdef C_AOT_SHM
+  // the system compilers keep nothing on disk: they come first. (decided at
+  // build time: where /dev/shm turns out unusable at run time, their temp
+  // files go under TMPDIR, yet they still come first. known and accepted)
   out[n++] = c_aot_candidate_env("CC", NULL);
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
     out[n++] = c_aot_candidate_executable(names[i], NULL);
@@ -2004,13 +2681,19 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve_memory_first(co
 //
 // warning! this is a JIT: an avenue for arbitrary code execution. the source
 // and the compiler must be trusted/constant. also:
-// - the environment is passed to the compiler as it is, except TMPDIR on unix
-//   (see the top of this file). variables such as
+// - the environment is passed to the compiler as it is, except TMPDIR
+//   (windows: TMP, TEMP and TMPDIR), see the top of this file. variables such as
 //   GCC_EXEC_PREFIX, COMPILER_PATH, CPATH, LIBRARY_PATH, LD_PRELOAD change
 //   what it runs or includes. resolving reads PATH, and any environment
 //   variable candidate you give it (both presets: CC).
 // - compiler diagnostics are returned in the error message; with outside
 //   influenced source, #include "/secret" can leak file fragments through it.
+// - the source and the compiled code are not hidden from the user running the
+//   program: on windows the source is a file while the compiler runs and the
+//   library a file while it is loaded (macos, C_AOT_NO_MEMORY_FILES: both
+//   during the compile), readable by that user and by administrators. memory
+//   files can be opened through /proc, and loaded code read from memory.
+//   don't use this to keep c code secret from whoever runs it.
 // - SIGCHLD must not be ignored / children not reaped elsewhere (waitpid would
 //   fail with ECHILD).
 static struct c_aot_compile_result c_aot_compile(const struct c_aot_compiler* compiler, const char* source, size_t source_size) {

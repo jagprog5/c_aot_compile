@@ -1,7 +1,7 @@
 # c_aot_compile (C)
 
-A single header, [`c_aot_compile.h`](c_aot_compile.h), for Linux, macOS and Windows. What it's for, the presets and
-the requirements are in the [top-level README](../README.md).
+A single header, [`c_aot_compile.h`](c_aot_compile.h), for Linux, macOS and Windows. What it's for, the presets, the
+requirements and what happens to temporary files are in the [top-level README](../README.md).
 
 - Copy the header into your project and include it **before any system header**. It defines `_GNU_SOURCE`, which
   only works that way. Otherwise, define `_GNU_SOURCE` yourself.
