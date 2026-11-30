@@ -7,6 +7,10 @@ requirements and what happens to temporary files are in the [top-level README](.
   only works that way. Otherwise, define `_GNU_SOURCE` yourself.
 - Linking: add `-ldl -lpthread` on Linux with glibc older than 2.34. They're harmless on newer glibc, and macOS and
   Windows need nothing extra.
+- 32-bit Linux with glibc: build your program with `-D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64` (glibc 2.34 and later).
+  With the default 32-bit `time_t`, timestamps after 2038 can't be read, so the cleanup of temp directories left by
+  crashed processes can't run. Compiling works either way. 64-bit systems, musl 1.2 and later, macOS and Windows need
+  nothing.
 
 ## Example
 

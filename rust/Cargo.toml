@@ -8,18 +8,3 @@ license = "MIT OR Apache-2.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[features]
-# Linux only: the source and the library as files in the private temp directory
-# instead of memory files, the way every other system works. For testing that
-# path, or for a system without memory files (memfd_create and /dev/fd), where
-# compiling otherwise fails.
-no_memory_files = []
-# Linux only: the base temp directory in /dev/shm (memory) instead of under
-# TMPDIR, so the compiler's own temp files stay in memory too. Caution: a crash
-# during a compile leaves its files there, in memory, for up to the leftover age
-# (14 days by default, see set_leftover_max_age); a program that crashes during
-# compiles again and again could fill memory with them. Known and accepted, for
-# this advanced, non-default combination: with no_memory_files as well, the
-# library is a file in /dev/shm, loaded from there, which fails where /dev/shm
-# is mounted noexec (Docker's default, many hardened systems).
-use_shm = []

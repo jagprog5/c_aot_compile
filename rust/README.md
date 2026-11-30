@@ -144,6 +144,5 @@ These environment variables select what the tests use:
 - `C_AOT_TEST_TCC_PROGRAM`: the path of an installed `tcc` program. This tests tcc as a compiler program on Linux. On
   glibc 2.41 and later it needs a tcc from `mob@772dc70d` on, such as the one the C demo builds.
 
-Two Linux features change where a compile's files are: `no_memory_files` hands the compiler the source and library as
-files, as other systems do, rather than memory files; `use_shm` puts the compiler's own temp files in `/dev/shm`
-(memory) rather than under `TMPDIR`.
+On Linux the tests compile both with memory files and with temp files (the fallback), whichever the compiler under test
+resolved to.

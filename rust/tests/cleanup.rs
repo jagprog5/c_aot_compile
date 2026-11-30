@@ -59,17 +59,12 @@ fn temp_directory_is_removed_after_use() {
     unsafe { std::env::set_var(var, &root) };
     let base = base();
     let count = |dir: &Path| std::fs::read_dir(dir).map_or(0, |d| d.count());
-    // where the base directory is in TMPDIR (TMP), only it is there, which
-    // stays, and holds nothing between compiles. with use_shm it is usually
-    // elsewhere (/dev/shm), and nothing goes in TMPDIR at all
-    let base_in_root = base.starts_with(&root);
+    // the base directory is in TMPDIR (TMP): only it is there, which stays,
+    // and holds nothing between compiles
+    assert!(base.starts_with(&root), "{}", base.display());
     let left = |in_base: usize| {
-        if base_in_root {
-            assert_eq!(count(&root), 1);
-            assert_eq!(count(&base), in_base);
-        } else {
-            assert_eq!(count(&root), 0);
-        }
+        assert_eq!(count(&root), 1);
+        assert_eq!(count(&base), in_base);
     };
 
     // a failed compile leaves nothing behind
@@ -98,10 +93,7 @@ fn temp_directory_is_removed_after_use() {
     drop(lib);
     left(0);
 
-    // only a base directory made in root is this test's to remove: elsewhere
-    // (/dev/shm) it is the real one, shared with other processes
-    if base_in_root {
-        let _ = std::fs::remove_dir(&base);
-    }
+    // the base directory was made in root, for this test
+    let _ = std::fs::remove_dir(&base);
     let _ = std::fs::remove_dir(&root);
 }

@@ -95,10 +95,8 @@ The list is yours to configure. Two ready-made ones, the presets, cover the usua
 - **Fast** (`c_aot_compiler_resolve_fast`, `Compiler::resolve_fast`): the fastest generated code. It tries the system's
   optimizing compilers first, with optimizing flags, and falls back to tcc last.
 - **Memory first** (`c_aot_compiler_resolve_memory_first`, `Compiler::resolve_memory_first`): keep source and compiled
-  code off disk where possible. libtcc never touches disk, so it comes first. On Linux with `/dev/shm` turned on
-  (`C_AOT_USE_SHM` in C, the `use_shm` feature in Rust) the system compilers work entirely in memory too, so they come
-  first instead. This is a priority, not a guarantee: a compiler that writes temporary files is still used if it is
-  the only one.
+  code off disk where possible. libtcc never touches disk, so it comes first. This is a priority, not a guarantee: a
+  compiler that writes temporary files is still used if it is the only one.
 
 Both take an optional libtcc. If you bundle one as a fallback for systems with no compiler at all (see
 [below](#no-compiler-on-the-system-bundle-libtcc)), pass its path, otherwise `NULL` (`None` in Rust). The memory first
@@ -148,10 +146,11 @@ libtcc writes no files. A compiler program does, and for those the library guara
 - **Private.** Each compile works in a directory of its own, in a per-user directory inside the system's temporary
   directory that only you can use. Everything the compiler writes goes there, its own temp files included. Private
   from other users, that is, not from the one running your program: don't rely on it to keep your C code secret.
-- **Off disk where possible.** On Linux, by default, the source and the library are handed to the compiler as memory
-  files; turn that off with `C_AOT_NO_MEMORY_FILES` (C) or the `no_memory_files` feature (Rust). The compiler's own
-  temp files are files under `TMPDIR` (on Windows, `%TEMP%`), unless `C_AOT_USE_SHM` / `use_shm` puts them in
-  `/dev/shm`, in memory. That is off by default: leftovers of a crash there take memory until they are removed.
+- **Off disk where possible.** On Linux the source and the library are handed to the compiler as memory files. If a
+  compiler can't work that way (no `memfd_create` or `/dev/fd`, a wrapper that writes to stdout, a linker that can't
+  write to `/dev/fd/1`), resolving tries the same compiler again with them as files in its private directory, before
+  moving on to the next candidate. The compiler's own temp files are files under `TMPDIR` (on Windows, `%TEMP%`).
+  They are never put in `/dev/shm`: leftovers of a crash there would take memory until they were removed.
 - **Removed when done, as best it can.** The directory is removed before the compile returns, whether it worked or
   not, once the compiler has exited. On Windows, where a loaded dll can't be deleted, it is removed when the code is
   destroyed (`c_aot_compile_result_destroy`, or dropping the `Library` in Rust). Removal is best effort: if a compiler

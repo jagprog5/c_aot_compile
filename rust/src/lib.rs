@@ -96,24 +96,22 @@
 //!   `/proc/self/fd/<fd>`. So a compiler program (or a wrapper around one, such
 //!   as a `CC` script) must not write anything to its stdout: that would land
 //!   in the library and corrupt it (resolving then fails with "invalid ELF
-//!   header"). Compilers don't, and their diagnostics go to stderr. A wrapper
-//!   that does can redirect its own output to stderr, or use the
-//!   `no_memory_files` feature. Memory files are required: without
-//!   `memfd_create` or `/dev/fd`, compiling fails, and resolving moves on to
-//!   the next candidate. The `no_memory_files` feature has them as files in
-//!   the private directory, as everywhere else. The compiler's own temp files
-//!   are files on disk either way, unless the `use_shm` feature puts the base
-//!   directory in `/dev/shm` (see below).
-//! - **macOS, other Unix, Windows, and Linux with the `no_memory_files`
-//!   feature:** the source and the library are files in the private
-//!   directory. There is no memory file a compiler can open by path. To keep
-//!   the files in memory anyway, point `TMPDIR` at a memory file system (or,
-//!   on Linux, use the `use_shm` feature).
+//!   header"). Compilers don't, and their diagnostics go to stderr. Resolving
+//!   tries every compiler program with memory files first, and if its test
+//!   program fails that way (no `memfd_create` or `/dev/fd`, a wrapper that
+//!   writes to stdout, a linker that can't write to `/dev/fd/1`), it tries the
+//!   same candidate again with files in the private directory, as everywhere
+//!   else, before moving on to the next candidate.
+//!   [`Compiler::memory_files`] says which it uses. The compiler's own temp
+//!   files are files under `<tmp>` either way.
+//! - **macOS, other Unix, Windows:** the source and the library are files in
+//!   the private directory. There is no memory file a compiler can open by
+//!   path.
 //! - **The base directory:** `<tmp>/4273fd1d-78b1-4674-9608-17e5409d0bba-<uid>`
-//!   (mode `0700`), where `<tmp>` is `TMPDIR` (or `/tmp`), or `/dev/shm` with
-//!   the `use_shm` feature (Linux, if it is a writable directory; see the
-//!   caution about memory in the source), and `<uid>` is the user's numeric
-//!   user id (`id -u`), so each user has one of their own;
+//!   (mode `0700`), where `<tmp>` is the system's temp directory (`TMPDIR` if
+//!   set; else the per-user temp directory on macOS, `/data/local/tmp` on
+//!   Android, `/tmp` elsewhere), and `<uid>` is the user's numeric user id
+//!   (`id -u`), so each user has one of their own;
 //!   `%TEMP%\4273fd1d-78b1-4674-9608-17e5409d0bba-<SID>` on Windows, where
 //!   `<SID>` is the user's security id, and the directory is made accessible
 //!   to that user only. It must be a real directory owned by this user (on
@@ -140,8 +138,8 @@
 //!   user could modify the library file;
 //! - the source and the compiled code are not hidden from the user running the
 //!   program: on Windows the source is a file while the compiler runs and the
-//!   library a file while it is loaded (macOS, `no_memory_files`: both during
-//!   the compile), readable by that user and by administrators. Memory files
+//!   library a file while it is loaded (macOS, other Unix, and Linux with a
+//!   compiler that can't use memory files: both during the compile), readable by that user and by administrators. Memory files
 //!   can be opened through `/proc`, and loaded code read from memory. Don't
 //!   use this to keep C code secret from whoever runs it.
 
@@ -337,21 +335,13 @@ impl fmt::Debug for Library {
 // program sets a very short one, which can then remove another program's long
 // compile.
 //
-// Caution, with the use_shm feature: /dev/shm is memory. A leftover there
-// takes memory for up to the leftover age (or until reboot), so a program that
-// crashes during compiles again and again, say a system service restarted in
-// a loop, can fill memory with them. That is unlikely (it takes a crash during
-// a compile each time), but consider a shorter leftover age, or leaving
-// /dev/shm off, for such a program.
-//
 // The base directory's name is predictable, so another user on the same
 // machine can make it first. Compiling then fails until it is removed: a
 // compile never writes into a directory someone else controls.
 //
 // The base directory, one per user, is made when first needed and never
-// removed: <tmp>/<NAME>-<uid> (Unix, mode 0700, where <tmp> is TMPDIR or
-// /tmp, or /dev/shm with the use_shm feature if it is usable, and <uid> is
-// the user's numeric user id, so each user has one of their own), or
+// removed: <tmp>/<NAME>-<uid> (Unix, mode 0700, where <tmp> is the system's
+// temp directory, see sys::temp_root, and <uid> is the user's numeric user id, so each user has one of their own), or
 // %TEMP%\<NAME>-<SID> (Windows: the user's security id, and made accessible
 // to that user only, in case TMP / TEMP is a shared directory). If it isn't a
 // real directory owned by this user (Unix: and private), compiling fails
@@ -366,9 +356,6 @@ mod temp {
     /// of this crate, and of the C header (which uses the same name), must
     /// agree on it, so that each one's sweep sees the others' leftovers.
     pub const NAME: &str = "4273fd1d-78b1-4674-9608-17e5409d0bba";
-
-    /// Whether the base directory is in /dev/shm (the use_shm feature).
-    pub const USE_SHM: bool = cfg!(all(target_os = "linux", feature = "use_shm"));
 
     /// The leftover age, in seconds (see above).
     pub static LEFTOVER_MAX_AGE: AtomicU64 = AtomicU64::new(14 * 24 * 60 * 60);
@@ -391,8 +378,12 @@ mod temp {
     /// directory. The first one in this process sweeps the base directory
     /// first.
     pub fn private_dir() -> Result<TempDir, Error> {
-        let base = sys::base_dir(USE_SHM)?;
+        let base = sys::base_dir()?;
         let dir = TempDir { path: sys::private_dir(&base)? };
+        // At most once per process, even if this sweep can't run (the
+        // reference time can't be read). Deliberately: the sweep is a passive
+        // cleanup that a later process does as well, not something to retry
+        // on every compile.
         if !SWEPT.swap(true, Ordering::AcqRel) {
             if let Ok(reference) = fs::metadata(&dir.path).and_then(|m| m.modified()) {
                 sweep(&base, reference);
@@ -467,7 +458,15 @@ pub const __TEMP_NAME: &str = temp::NAME;
 /// The base directory compiles use now (made if missing), for tests.
 #[doc(hidden)]
 pub fn __base_dir() -> Result<PathBuf, String> {
-    sys::base_dir(temp::USE_SHM).map_err(|e| e.to_string())
+    sys::base_dir().map_err(|e| e.to_string())
+}
+
+/// How many times this process made the base directory private (set its
+/// access list), for tests.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn __made_private() -> u32 {
+    sys::MADE_PRIVATE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sweeps `base` now, as the first compile does with the real base directory.
@@ -512,26 +511,15 @@ mod sys {
         }
     }
 
-    /// The directory the base directory goes in: with `use_shm` (the use_shm
-    /// feature), `shm` (`/dev/shm`, a memory file system) if it is a writable
-    /// directory, even if `TMPDIR` is set. Else, and where `shm` isn't usable
-    /// (AWS Lambda has no `/dev/shm`), the system's temp directory, found as
-    /// `std::env::temp_dir()` does, and as the C header does, so both find the
-    /// same base directory: `TMPDIR` if set (and not empty, unlike std); else,
-    /// on Apple systems, the per-user temp directory; else `/data/local/tmp`
-    /// on Android, `/tmp` elsewhere.
-    /// Known and accepted: where `/dev/shm` is the only writable directory (a
-    /// container with a read-only root file system), that takes
-    /// `TMPDIR=/dev/shm` or the use_shm feature; it isn't found on its own.
-    pub(crate) fn temp_root(use_shm: bool, shm: &Path) -> PathBuf {
-        let writable = || {
-            let Ok(c_path) = CString::new(shm.as_os_str().as_bytes()) else { return false };
-            // SAFETY: a NUL terminated path.
-            unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-        };
-        if use_shm && shm.is_dir() && writable() {
-            return shm.to_path_buf();
-        }
+    /// The directory the base directory goes in: the system's temp
+    /// directory, found as `std::env::temp_dir()` does, and as the C header
+    /// does, so both find the same base directory: `TMPDIR` if set (and not
+    /// empty, unlike std); else, on Apple systems, the per-user temp
+    /// directory; else `/data/local/tmp` on Android, `/tmp` elsewhere. Known
+    /// and accepted: where that isn't writable (a container with a read-only
+    /// root file system), compiling fails until `TMPDIR` names a directory
+    /// that is.
+    pub(crate) fn temp_root() -> PathBuf {
         // std::env::temp_dir()'s rule, written out so that an empty TMPDIR
         // counts as unset (std would return ""), and so it is the C header's
         match std::env::var_os("TMPDIR") {
@@ -565,8 +553,8 @@ mod sys {
     /// bit, which /tmp always has): the private directory is then made in the
     /// checked base directory by its path, which someone else could swap for
     /// a link meanwhile.
-    pub fn base_dir(use_shm: bool) -> Result<PathBuf, Error> {
-        let root = temp_root(use_shm, Path::new("/dev/shm"));
+    pub fn base_dir() -> Result<PathBuf, Error> {
+        let root = temp_root();
         let base = root.join(format!("{}-{}", temp::NAME, euid()));
         match fs::DirBuilder::new().mode(0o700).create(&base) {
             Ok(()) => {}
@@ -681,32 +669,24 @@ mod sys {
     mod tests {
         use super::*;
 
-        /// Without a usable /dev/shm (AWS Lambda has none), the base
-        /// directory goes under the temp directory, memory files or not.
+        /// The base directory goes under the system's temp directory (never
+        /// /dev/shm).
         #[test]
-        fn temp_root_falls_back_without_shm() {
+        fn temp_root_is_the_system_temp_dir() {
             // TMPDIR if set and not empty, else the system's default: the
             // per-user directory on Apple systems (only checked to be absolute
-            // here), /data/local/tmp on Android, /tmp elsewhere. In /dev/shm
-            // only when asked to and usable
-            let missing = Path::new("/c_aot_test_no_such_shm");
+            // here), /data/local/tmp on Android, /tmp elsewhere
             let tmpdir = match std::env::var_os("TMPDIR").filter(|d| !d.is_empty()) {
                 Some(dir) => PathBuf::from(dir),
                 None if cfg!(target_vendor = "apple") => {
-                    let found = temp_root(false, missing);
+                    let found = temp_root();
                     assert!(found.is_absolute(), "{}", found.display());
                     found
                 }
                 None if cfg!(target_os = "android") => PathBuf::from("/data/local/tmp"),
                 None => PathBuf::from("/tmp"),
             };
-            assert_eq!(temp_root(true, missing), tmpdir);
-            assert_eq!(temp_root(false, missing), tmpdir);
-            let shm = Path::new("/dev/shm");
-            if shm.is_dir() {
-                assert_eq!(temp_root(true, shm), shm);
-                assert_eq!(temp_root(false, shm), tmpdir);
-            }
+            assert_eq!(temp_root(), tmpdir);
         }
     }
 }
@@ -750,6 +730,8 @@ mod sys {
             sd: *mut *mut c_void,
         ) -> u32;
         fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
+        fn GetAclInformation(acl: *mut c_void, info: *mut c_void, length: u32, class: i32) -> i32;
+        fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
         fn GetSecurityDescriptorDacl(sd: *mut c_void, present: *mut i32, dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
         fn GetSecurityDescriptorControl(sd: *mut c_void, control: *mut u16, revision: *mut u32) -> i32;
         fn SetSecurityInfo(
@@ -762,6 +744,14 @@ mod sys {
             sacl: *mut c_void,
         ) -> u32;
         fn CreateWellKnownSid(kind: i32, domain: *mut c_void, sid: *mut c_void, size: *mut u32) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        bytes_in_use: u32,
+        bytes_free: u32,
     }
 
     #[repr(C)]
@@ -795,6 +785,64 @@ mod sys {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const DELETE: u32 = 0x0001_0000;
     const SE_DACL_PROTECTED: u16 = 0x1000;
+    const ACL_SIZE_INFORMATION_CLASS: i32 = 2; // AclSizeInformation
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+    /// How many times [`base_dir`] made the base directory private (set its
+    /// access list), for the tests: once it is, compiles leave it be.
+    pub static MADE_PRIVATE: AtomicU32 = AtomicU32::new(0);
+
+    /// Do the access lists `a` and `b` say the same: the same entries, in the
+    /// same order? By what each entry means (its type, flags, access mask and
+    /// SID), not byte for byte: Windows doesn't promise to hand a stored list
+    /// back with the size and layout it was given.
+    ///
+    /// # Safety
+    /// `a` and `b` are null or valid ACLs.
+    unsafe fn same_acl(a: *mut c_void, b: *mut c_void) -> bool {
+        if a.is_null() || b.is_null() {
+            return false;
+        }
+        let count = |acl: *mut c_void| {
+            let mut info = AclSizeInformation::default();
+            let size = std::mem::size_of::<AclSizeInformation>() as u32;
+            // SAFETY: a valid ACL, and room for the information.
+            (unsafe { GetAclInformation(acl, (&mut info as *mut AclSizeInformation).cast(), size, ACL_SIZE_INFORMATION_CLASS) } != 0).then_some(info.ace_count)
+        };
+        let (Some(n), Some(m)) = (count(a), count(b)) else { return false };
+        if n != m {
+            return false;
+        }
+        for i in 0..n {
+            let (mut x, mut y) = (std::ptr::null_mut::<c_void>(), std::ptr::null_mut::<c_void>());
+            // SAFETY: valid ACLs with n entries, and out pointers.
+            if unsafe { GetAce(a, i, &mut x) == 0 || GetAce(b, i, &mut y) == 0 } {
+                return false;
+            }
+            // an entry starts with its header: type (u8), flags (u8), size (u16)
+            let (x, y) = (x.cast::<u8>(), y.cast::<u8>());
+            // SAFETY: each entry is at least its 4 byte header long.
+            let (kind, flags, size) = unsafe { (*x, *x.add(1), u16::from_le_bytes([*x.add(2), *x.add(3)]) as usize) };
+            // SAFETY: as above.
+            if unsafe { kind != *y || flags != *y.add(1) || size != u16::from_le_bytes([*y.add(2), *y.add(3)]) as usize } {
+                return false;
+            }
+            let same = if kind == ACCESS_ALLOWED_ACE_TYPE || kind == ACCESS_DENIED_ACE_TYPE {
+                // the same layout: the header, a mask (u32), then the SID
+                // SAFETY: such an entry holds a mask and a valid SID after its header.
+                unsafe { x.add(4).cast::<u32>().read_unaligned() == y.add(4).cast::<u32>().read_unaligned() && EqualSid(x.add(8).cast(), y.add(8).cast()) != 0 }
+            } else {
+                // a kind the private list never has: then only identical counts
+                // SAFETY: both entries are size bytes long.
+                unsafe { std::slice::from_raw_parts(x, size) == std::slice::from_raw_parts(y, size) }
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // needed to open a directory
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000; // a link itself, not its target
@@ -914,7 +962,7 @@ mod sys {
     /// TMP / TEMP is a shared directory. It is made private: only this user has
     /// access, and that is inherited by everything in it. An error if it can't
     /// be made, isn't a real directory, or someone else owns it.
-    pub fn base_dir(_memory: bool) -> Result<PathBuf, Error> {
+    pub fn base_dir() -> Result<PathBuf, Error> {
         let err = |context| move |source| Error::Io { context, source };
         let root = temp_root().map_err(err("getting the temp directory"))?;
         let user = token_info(TOKEN_USER).ok_or_else(|| err("getting this user's SID")(io::Error::last_os_error()))?;
@@ -991,21 +1039,15 @@ mod sys {
         let (mut present, mut defaulted, mut dacl) = (0, 0, std::ptr::null_mut());
         // SAFETY: the security descriptor made above, and out pointers into it.
         let rc = if unsafe { GetSecurityDescriptorDacl(private_sd.0, &mut present, &mut dacl, &mut defaulted) } != 0 {
-            // an ACL starts with its revision (u8), a pad (u8) and its size in bytes (u16)
-            // SAFETY: both point to ACLs at least 4 bytes long, and their sizes bound the compare.
-            let size = |acl: *mut c_void| unsafe { u16::from_le_bytes([*acl.cast::<u8>().add(2), *acl.cast::<u8>().add(3)]) as usize };
             let (mut control, mut revision) = (0u16, 0u32);
             // SAFETY: the existing security descriptor, and out pointers.
             let protected = unsafe { GetSecurityDescriptorControl(existing_sd.0, &mut control, &mut revision) } != 0 && control & SE_DACL_PROTECTED != 0;
-            let already = protected
-                && !dacl.is_null()
-                && !existing_dacl.is_null()
-                && size(dacl) == size(existing_dacl)
-                // SAFETY: both ACLs are size(dacl) bytes long.
-                && unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size(dacl)) == std::slice::from_raw_parts(existing_dacl.cast::<u8>(), size(dacl)) };
+            // SAFETY: both are null or the ACLs of live security descriptors.
+            let already = protected && unsafe { same_acl(existing_dacl, dacl) };
             if already {
                 0
             } else {
+                MADE_PRIVATE.fetch_add(1, Ordering::Relaxed);
                 let null = std::ptr::null_mut();
                 // SAFETY: a live handle with WRITE_DAC, and the DACL from above.
                 unsafe { SetSecurityInfo(dir.as_raw_handle().cast(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null, null, dacl, null) }
@@ -1234,19 +1276,12 @@ impl Candidate {
 /// The memory first preset: the candidates to try when keeping source and
 /// compiled code in memory matters most, then speed. It is a priority, not a guarantee: where only
 /// a compiler program that writes temporary files exists, that program is
-/// still used, last. What writes nothing to disk: libtcc, and, on Linux with
-/// the `use_shm` feature, the compilers below, whose source and library are
-/// memory files (or files in `/dev/shm`) and whose own temporary files go in
-/// a private directory in `/dev/shm`. The order:
-/// - **Linux with the `use_shm` feature:** `$CC`, then `cc`, `gcc`, `clang`
-///   (nothing touches disk), then your bundled libtcc and the system's as the
-///   fallback, then `tcc` as a program, last.
-/// - **Everywhere else** (Linux by default, macOS, Windows, other Unix): your
-///   bundled libtcc and the system's first (the only option that never
-///   touches disk there), then `tcc` as a program (it compiles fastest; last
-///   on Linux), then `$CC`, then `cc`, `gcc`, `clang` (Windows: `gcc`,
-///   `clang`, `cc`). On Linux by default the compilers' source and library
-///   are memory files, but their own temporary files are on disk.
+/// still used, last. Only libtcc writes nothing to disk, so the order is: your
+/// bundled libtcc and the system's first, then `tcc` as a program (it compiles
+/// fastest; last on Linux), then `$CC`, then `cc`, `gcc`, `clang` (Windows:
+/// `gcc`, `clang`, `cc`). On Linux the compilers' source and library are
+/// memory files where they can be (see the crate docs), but their own
+/// temporary files are on disk.
 ///
 /// Why `tcc` as a program is last on Linux: a tcc older than `mob@772dc70d`
 /// (2026-11-26; that includes 0.9.27, the last release, and so most installed
@@ -1262,10 +1297,6 @@ impl Candidate {
 /// system's" libtcc is an installed one, found by the loader; it is skipped if
 /// there is none.
 pub fn memory_first_candidates(bundled_tcc_library: Option<&Path>) -> Vec<Candidate> {
-    // with /dev/shm, the system compilers keep nothing on disk. (Decided at
-    // build time: where /dev/shm turns out unusable at run time, their temp
-    // files go under TMPDIR, yet they still come first. Known and accepted.)
-    const IN_MEMORY: bool = temp::USE_SHM;
     let tcc_libraries: Vec<Candidate> = bundled_tcc_library
         .into_iter()
         .chain([Path::new(SYSTEM_TCC_LIBRARY)])
@@ -1276,21 +1307,13 @@ pub fn memory_first_candidates(bundled_tcc_library: Option<&Path>) -> Vec<Candid
     let tcc_program = Candidate::executable("tcc");
     let tcc_last = cfg!(target_os = "linux"); // see above
 
-    let mut list = Vec::new();
-    if IN_MEMORY {
-        // the system compilers keep nothing on disk: they come first
-        list.push(Candidate::env("CC"));
-        list.extend(programs);
-        list.extend(tcc_libraries);
-    } else {
-        // only libtcc keeps nothing on disk: it comes first
-        list.extend(tcc_libraries);
-        if !tcc_last {
-            list.push(tcc_program.clone());
-        }
-        list.push(Candidate::env("CC"));
-        list.extend(programs);
+    // only libtcc keeps nothing on disk: it comes first
+    let mut list = tcc_libraries;
+    if !tcc_last {
+        list.push(tcc_program.clone());
     }
+    list.push(Candidate::env("CC"));
+    list.extend(programs);
     if tcc_last {
         list.push(tcc_program);
     }
@@ -1381,8 +1404,9 @@ pub struct Compiler {
 
 #[derive(Clone)]
 enum Backend {
-    /// A compiler program, with the candidate's extra args.
-    Executable { path: PathBuf, args: Vec<String> },
+    /// A compiler program, with the candidate's extra args. `memory_files`:
+    /// see [`Compiler::memory_files`].
+    Executable { path: PathBuf, args: Vec<String>, memory_files: bool },
     Tcc(Arc<Tcc>),
 }
 
@@ -1434,6 +1458,25 @@ impl Compiler {
         }
     }
 
+    /// Linux: whether a compiler program is handed the source and the library
+    /// as memory files (`true`), or as files in its private temp directory
+    /// (`false`: resolving tried memory files first, and they failed the test
+    /// program). Always `false` elsewhere, and for libtcc, which compiles in
+    /// this process.
+    pub fn memory_files(&self) -> bool {
+        matches!(self.backend, Backend::Executable { memory_files: true, .. })
+    }
+
+    /// Hands a compiler program the source and the library as memory files or
+    /// not, whatever resolving found. Only for this crate's tests, which test
+    /// both ways with one compiler.
+    #[doc(hidden)]
+    pub fn __set_memory_files(&mut self, memory: bool) {
+        if let Backend::Executable { memory_files, .. } = &mut self.backend {
+            *memory_files = memory && MEMORY_FILES;
+        }
+    }
+
     /// The executable (made absolute, symlinks kept), or the libtcc as given.
     pub fn path(&self) -> &Path {
         match &self.backend {
@@ -1451,7 +1494,7 @@ impl Compiler {
     /// See the crate docs for the security caveats.
     pub fn compile(&self, source: &str) -> Result<Library, Error> {
         match &self.backend {
-            Backend::Executable { path, args } => compile_executable(path, args, source),
+            Backend::Executable { path, args, memory_files } => compile_executable(path, args, source, *memory_files),
             Backend::Tcc(tcc) => compile_tcc(tcc, source),
         }
     }
@@ -1463,25 +1506,52 @@ impl fmt::Debug for Compiler {
             .field("kind", &self.kind())
             .field("path", &self.path())
             .field("candidate", &self.candidate)
+            .field("memory_files", &self.memory_files())
             .finish()
     }
 }
 
-/// Resolves one candidate, then proves it works.
+/// Whether this system has memory files a compiler program can be handed.
+const MEMORY_FILES: bool = cfg!(target_os = "linux");
+
+/// Resolves one candidate, then proves it works. A compiler program is tried
+/// with memory files first, then with temp files (Linux; elsewhere only temp
+/// files), and the reason then says how each went.
 fn try_candidate(candidate: &Candidate, index: usize) -> Result<Compiler, String> {
-    let backend = match candidate {
-        Candidate::Executable { program, args, .. } => Backend::Executable { path: exe_from_value(program.as_os_str())?, args: args.clone() },
+    let (path, args, prefix) = match candidate {
+        Candidate::Executable { program, args, .. } => (exe_from_value(program.as_os_str())?, args, String::new()),
         Candidate::Env { variable, args, .. } => {
             let value = match std::env::var_os(variable) {
                 Some(v) if !v.is_empty() => v,
                 _ => return Err("not set".to_owned()),
             };
-            let path = exe_from_value(&value).map_err(|why| format!("set to \"{}\": {why}", value.to_string_lossy()))?;
-            Backend::Executable { path, args: args.clone() }
+            let prefix = format!("set to \"{}\": ", value.to_string_lossy());
+            let path = exe_from_value(&value).map_err(|why| format!("{prefix}{why}"))?;
+            (path, args, prefix)
         }
-        Candidate::TccLibrary { library, configure, .. } => Backend::Tcc(Arc::new(Tcc::load(library, configure.clone())?)),
+        Candidate::TccLibrary { library, configure, .. } => {
+            let compiler = Compiler { backend: Backend::Tcc(Arc::new(Tcc::load(library, configure.clone())?)), candidate: index };
+            return prove(compiler, candidate);
+        }
     };
-    let compiler = Compiler { backend, candidate: index };
+    let modes: &[bool] = if MEMORY_FILES { &[true, false] } else { &[false] };
+    let mut reasons = prefix;
+    for &memory_files in modes {
+        let backend = Backend::Executable { path: path.clone(), args: args.clone(), memory_files };
+        match prove(Compiler { backend, candidate: index }, candidate) {
+            Ok(compiler) => return Ok(compiler),
+            Err(reason) if modes.len() > 1 => {
+                let how = if memory_files { "with memory files" } else { "with temp files" };
+                reasons.push_str(&format!("\n{how}: {}", reason.replace('\n', "\n  ")));
+            }
+            Err(reason) => reasons.push_str(&reason),
+        }
+    }
+    Err(reasons)
+}
+
+/// Compiles the candidate's test program with `compiler`, loads it and runs it.
+fn prove(compiler: Compiler, candidate: &Candidate) -> Result<Compiler, String> {
     let lib = compiler
         .compile(candidate.test().unwrap_or(BUILTIN_TEST))
         .map_err(|e| format!("failed to compile the test program:\n{e}"))?;
@@ -1851,14 +1921,13 @@ fn compile_tcc(tcc: &Arc<Tcc>, source: &str) -> Result<Library, Error> {
 #[doc(hidden)]
 pub fn __compile_with_executable(compiler: &Path, args: &[&str], source: &str) -> Result<Library, Error> {
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    compile_executable(compiler, &args, source)
+    compile_executable(compiler, &args, source, MEMORY_FILES)
 }
 
-/// Linux: the source and the library of a compiler program live in memory
-/// files (`memfd_create`), so neither touches disk. Everywhere else, or with
-/// the `no_memory_files` feature, `files` is `None` and they are files in the
-/// private temp directory.
-#[cfg(all(target_os = "linux", not(feature = "no_memory_files")))]
+/// Linux: the source and the library of a compiler program can live in
+/// memory files (`memfd_create`), so neither touches disk. Everywhere else
+/// they are files in the private temp directory.
+#[cfg(target_os = "linux")]
 mod memory {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -1873,13 +1942,12 @@ mod memory {
         }
     }
 
-    /// The source's and the library's memory files. They are required: if
-    /// the system has none (or no `/dev/fd`, which the compiler writes its
-    /// output through), compiling fails, and resolving moves on to the next
-    /// candidate, rather than write files.
-    pub fn files() -> Result<Option<(File, File)>, Error> {
+    /// The source's and the library's memory files. If the system has none
+    /// (or no `/dev/fd`, which the compiler writes its output through), this
+    /// compile fails, and resolving then tries temp files.
+    pub fn files() -> Result<(File, File), Error> {
         let err = |source| Error::Io {
-            context: "creating memory files (the no_memory_files feature uses files)",
+            context: "creating memory files",
             source,
         };
         let (source, library) = (memfd(c"c_aot_source").map_err(err)?, memfd(c"c_aot_library").map_err(err)?);
@@ -1888,11 +1956,11 @@ mod memory {
         // closed stdin)
         if !Path::new(&format!("/dev/fd/{}", source.as_raw_fd())).exists() {
             return Err(Error::Io {
-                context: "memory files need /dev/fd (the no_memory_files feature uses files)",
+                context: "memory files need /dev/fd",
                 source: io::Error::new(io::ErrorKind::NotFound, "/dev/fd"),
             });
         }
-        Ok(Some((source, library)))
+        Ok((source, library))
     }
 
     /// Loads the library in a memory file. The loader names a library by the
@@ -1917,12 +1985,12 @@ mod memory {
     }
 }
 
-#[cfg(not(all(target_os = "linux", not(feature = "no_memory_files"))))]
+#[cfg(not(target_os = "linux"))]
 mod memory {
     use super::*;
 
-    pub fn files() -> Result<Option<(File, File)>, Error> {
-        Ok(None)
+    pub fn files() -> Result<(File, File), Error> {
+        unreachable!("no memory files on this system")
     }
 
     #[allow(dead_code)]
@@ -1931,8 +1999,10 @@ mod memory {
     }
 }
 
-fn compile_executable(compiler: &Path, candidate_args: &[String], source: &str) -> Result<Library, Error> {
-    let memory_files = memory::files()?;
+/// `memory_files`: the source and the library as memory files (Linux only),
+/// else as files in the private directory.
+fn compile_executable(compiler: &Path, candidate_args: &[String], source: &str, memory_files: bool) -> Result<Library, Error> {
+    let memory_files = if memory_files && MEMORY_FILES { Some(memory::files()?) } else { None };
     // The compile's private directory (see "temporary directories"). The
     // compiler's TMPDIR (Windows: TMP, TEMP and TMPDIR) is set to it, so what
     // the compiler writes there itself is removed with it. Declared before

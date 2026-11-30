@@ -85,18 +85,61 @@ static void library_base(char* base, size_t size) {
   c_aot_result_init(&r);
 #ifdef _WIN32
   bool ok = c_aot_base_dir(base, size, &r);
-#elif defined(C_AOT_SHM)
-  char root[PATH_MAX];
-  bool ok = c_aot_base_dir(c_aot_temp_root(true, "/dev/shm", root, sizeof(root)), base, size, &r);
 #else
   char root[PATH_MAX];
-  bool ok = c_aot_base_dir(c_aot_temp_root(false, "/dev/shm", root, sizeof(root)), base, size, &r);
+  bool ok = c_aot_base_dir(c_aot_temp_root(root, sizeof(root)), base, size, &r);
 #endif
   if (!ok) {
     fputs(r.value.error_msg ? r.value.error_msg : "out of memory\n", stderr);
   }
   assert(ok);
 }
+
+#ifdef _WIN32
+// the base directory is made private (its access list set) only when it
+// isn't: setting it walks everything in it, other processes' compiles too. so
+// a compile that finds it private, as made, leaves it be, and one made by
+// something else, with what it inherited from TMP, is made private once
+static void test_base_dir_made_private_once(void) {
+  char base[1024];
+  library_base(base, sizeof(base));
+  LONG before = c_aot_win_made_private;
+  library_base(base, sizeof(base));
+  library_base(base, sizeof(base));
+  assert(c_aot_win_made_private == before);
+
+  // in a TMP of its own, so the real base directory is never opened up
+  char saved[MAX_PATH];
+  DWORD had = GetEnvironmentVariableA("TMP", saved, (DWORD)sizeof(saved));
+  assert(had < sizeof(saved));
+  char temp[MAX_PATH], dir[MAX_PATH + 64];
+  assert(GetTempPathA((DWORD)sizeof(temp), temp));
+  snprintf(dir, sizeof(dir), "%sc_aot_test_acl_%lu", temp, (unsigned long)GetCurrentProcessId());
+  assert(CreateDirectoryA(dir, NULL));
+  assert(SetEnvironmentVariableA("TMP", dir));
+
+  // made here, private from the start: nothing to set, then or later
+  before = c_aot_win_made_private;
+  library_base(base, sizeof(base));
+  library_base(base, sizeof(base));
+  assert(c_aot_win_made_private == before);
+
+  // as if something else made it: inheriting from TMP, not protected. made
+  // private once, then left be
+  ACL empty;
+  assert(InitializeAcl(&empty, sizeof(empty), ACL_REVISION));
+  assert(SetNamedSecurityInfoA(base, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, &empty, NULL) ==
+         ERROR_SUCCESS);
+  library_base(base, sizeof(base));
+  assert(c_aot_win_made_private == before + 1);
+  library_base(base, sizeof(base));
+  assert(c_aot_win_made_private == before + 1);
+
+  assert(SetEnvironmentVariableA("TMP", had ? saved : NULL));
+  assert(RemoveDirectoryA(base));
+  assert(RemoveDirectoryA(dir));
+}
+#endif
 
 static void test_no_alias(void) {
   // two libraries loaded at once must not alias each other
@@ -118,7 +161,8 @@ static void test_reused_fd_number_does_not_alias(void) {
   struct c_aot_candidate list[] = {c_aot_candidate_executable(g_compiler->value.executable.path, keep)};
   struct c_aot_resolve_result resolved = c_aot_compiler_resolve(list, 1);
   assert(resolved.type == C_AOT_RESOLVE_OK);
-  const struct c_aot_compiler* compiler = &resolved.value.compiler;
+  struct c_aot_compiler* compiler = &resolved.value.compiler;
+  compiler->value.executable.memory_files = true; // what this tests
   const char* a_src = "C_AOT_EXPORT int f(void){return 1;}";
   const char* b_src = "C_AOT_EXPORT int f(void){return 2;}";
   struct c_aot_compile_result a = c_aot_compile(compiler, a_src, strlen(a_src));
@@ -131,6 +175,86 @@ static void test_reused_fd_number_does_not_alias(void) {
   c_aot_resolve_result_destroy(&resolved);
 }
 #endif
+
+#ifdef C_AOT_MEMORY_FILES
+// resolving tries a compiler program with memory files first, then with temp
+// files: a wrapper that writes to its stdout once the compiler is done
+// corrupts a library in a memory file (its stdout), so it falls back to temp
+// files, and works
+static void test_memory_files_fall_back_to_temp_files(void) {
+  // a real compiler works with memory files
+  struct c_aot_candidate direct[] = {c_aot_candidate_executable(g_compiler->value.executable.path, NULL)};
+  struct c_aot_resolve_result fine = c_aot_compiler_resolve(direct, 1);
+  assert(fine.type == C_AOT_RESOLVE_OK && fine.value.compiler.value.executable.memory_files);
+  c_aot_resolve_result_destroy(&fine);
+
+  char dir[] = "/tmp/c_aot_test_fallback_XXXXXX";
+  assert(mkdtemp(dir));
+  char noisy[256], broken[256], body[1024];
+  snprintf(noisy, sizeof(noisy), "%s/noisy.sh", dir);
+  snprintf(broken, sizeof(broken), "%s/broken.sh", dir);
+  // after the compiler: before it, the linker's open of /dev/fd/1 (O_TRUNC)
+  // would wipe it
+  snprintf(body, sizeof(body), "#!/bin/sh\n\"%s\" \"$@\" || exit\necho 'not a library'\n", g_compiler->value.executable.path);
+  FILE* f = fopen(noisy, "w");
+  assert(f);
+  fputs(body, f);
+  fclose(f);
+  assert(chmod(noisy, 0755) == 0);
+  f = fopen(broken, "w");
+  assert(f);
+  fputs("#!/bin/sh\necho nope >&2\nexit 1\n", f);
+  fclose(f);
+  assert(chmod(broken, 0755) == 0);
+
+  struct c_aot_candidate list[] = {c_aot_candidate_executable(noisy, NULL)};
+  struct c_aot_resolve_result fell = c_aot_compiler_resolve(list, 1);
+  assert(fell.type == C_AOT_RESOLVE_OK);
+  assert(fell.value.compiler.candidate == 0);
+  assert(!fell.value.compiler.value.executable.memory_files);
+  const char* src = "C_AOT_EXPORT int f(void){return 7;}";
+  struct c_aot_compile_result r = c_aot_compile(&fell.value.compiler, src, strlen(src));
+  assert(r.type == C_AOT_COMPILE_OK && call_f(&r) == 7);
+  c_aot_compile_result_destroy(&r);
+  c_aot_resolve_result_destroy(&fell);
+
+  // failing both ways: the report says how each went
+  struct c_aot_candidate none[] = {c_aot_candidate_executable(broken, NULL)};
+  struct c_aot_resolve_result failed = c_aot_compiler_resolve(none, 1);
+  assert(failed.type == C_AOT_RESOLVE_ERR && failed.value.error_msg);
+  const char* memory = strstr(failed.value.error_msg, "with memory files: failed to compile the test program");
+  const char* files = strstr(failed.value.error_msg, "with temp files: failed to compile the test program");
+  assert(memory && files && memory < files);
+  c_aot_resolve_result_destroy(&failed);
+
+  unlink(noisy);
+  unlink(broken);
+  rmdir(dir);
+}
+#endif
+
+// the compile tests, for the compiler under test as it was resolved and, on
+// linux, with temp files too (memory files are the default there)
+static void test_no_alias(void);
+static void test_source_need_not_be_nul_terminated(void);
+static void test_extra_args(void);
+static void test_large_and_empty_source(void);
+static void test_compile_error(void);
+
+static void test_compiles_both_ways(void) {
+#ifdef C_AOT_MEMORY_FILES
+  struct c_aot_compiler* compiler = &g_resolved.value.compiler;
+  bool resolved_with = compiler->value.executable.memory_files;
+  compiler->value.executable.memory_files = !resolved_with;
+  test_no_alias();
+  test_compile_error();
+  test_source_need_not_be_nul_terminated();
+  test_extra_args();
+  test_large_and_empty_source();
+  compiler->value.executable.memory_files = resolved_with;
+  printf("compiles with %s files too\n", resolved_with ? "temp" : "memory");
+#endif
+}
 
 static void test_compile_error(void) {
   // compile error is reported, with the compiler's stderr
@@ -212,13 +336,6 @@ static void test_memory_first_candidates_order(void) {
   assert(list[system_at].type == C_AOT_CANDIDATE_TCC_LIBRARY && strcmp(named(&list[system_at]), "/some/libtcc.so") == 0);
   assert(is_system_tcc_library(&list[system_at + 1]));
   bool cc_first_with = list[0].type == C_AOT_CANDIDATE_ENV && strcmp(named(&list[0]), "CC") == 0;
-#ifdef C_AOT_SHM
-  // /dev/shm: the system compilers keep nothing on disk, so $CC and they come
-  // first, then the libtccs, then tcc as a program, last
-  assert(cc_first_with);
-  assert(system_at + 2 == with - 1);
-  assert(is_tcc_program(&list[with - 1]));
-#else
   // the compilers' own temp files are on disk: only libtcc keeps nothing
   // there, so they come first, before $CC
   assert(!cc_first_with && system_at == 0);
@@ -232,7 +349,6 @@ static void test_memory_first_candidates_order(void) {
   assert(list[3].type == C_AOT_CANDIDATE_ENV && strcmp(named(&list[3]), "CC") == 0);
   c_aot_memory_first_candidates(list, NULL);
   assert(is_system_tcc_library(&list[0]) && is_tcc_program(&list[1]) && list[2].type == C_AOT_CANDIDATE_ENV);
-#endif
 #endif
   // tcc as a program is in the list exactly once, wherever it is
   with = c_aot_memory_first_candidates(list, "/some/libtcc.so");
@@ -585,10 +701,10 @@ static void test_dying_compiler_does_not_hang(void) {
 #ifdef _WIN32
   // a bad flag makes the compiler exit at once, without reading stdin
   const char* const bad_args[] = {"--no-such-flag-xyz", NULL};
-  struct c_aot_compile_result dead = c_aot_compile_exec(big, n, g_compiler->value.executable.path, bad_args);
+  struct c_aot_compile_result dead = c_aot_compile_exec(big, n, g_compiler->value.executable.path, bad_args, false);
 #else
   // "false" via PATH: it's /bin/false on linux, /usr/bin/false on macos
-  struct c_aot_compile_result dead = c_aot_compile_exec(big, n, "false", NULL);
+  struct c_aot_compile_result dead = c_aot_compile_exec(big, n, "false", NULL, g_compiler->value.executable.memory_files);
 #endif
   assert(dead.type == C_AOT_COMPILE_ERR);
   assert(dead.value.error_msg && strstr(dead.value.error_msg, "exited with code")); // it really ran
@@ -683,8 +799,7 @@ static void test_compiler_gets_a_private_tmpdir(void) {
     } else {
       unsetenv("TMPDIR");
     }
-    // where the base directory goes: TMPDIR, or /tmp; with C_AOT_USE_SHM,
-    // /dev/shm (if usable), whatever the caller set
+    // where the base directory goes: TMPDIR, or /tmp
     char base[PATH_MAX], expected[PATH_MAX + 2];
     library_base(base, sizeof(base));
     snprintf(expected, sizeof(expected), "%s/", base);
@@ -693,7 +808,7 @@ static void test_compiler_gets_a_private_tmpdir(void) {
       struct c_aot_compile_result r;
       struct c_aot_resolve_result resolved;
       if (die) {
-        r = c_aot_compile_exec(src, strlen(src), killed, no_args);
+        r = c_aot_compile_exec(src, strlen(src), killed, no_args, g_compiler->value.executable.memory_files);
         assert(r.type == C_AOT_COMPILE_ERR);
         assert(strstr(r.value.error_msg, "killed by signal 9"));
       } else {
@@ -730,26 +845,20 @@ static void test_compiler_gets_a_private_tmpdir(void) {
   unlink(record);
   char base[512];
   snprintf(base, sizeof(base), "%s/" C_AOT_TEMP_NAME "-%lu", dir, (unsigned long)geteuid());
-  rmdir(base); // unless C_AOT_USE_SHM put it in /dev/shm, the base directory was made in dir
+  rmdir(base); // the base directory was made in dir
   rmdir(dir);
 }
 
-// the base directory goes under TMPDIR (or /tmp), and in /dev/shm only when
-// asked to (C_AOT_USE_SHM) and it is usable (aws lambda has none)
+// the base directory goes under TMPDIR, or the system's temp directory
+// (never /dev/shm)
 static void test_temp_root(void) {
   char buf[PATH_MAX];
   char* saved = getenv("TMPDIR") ? strdup(getenv("TMPDIR")) : NULL;
-  const char* missing = "/c_aot_test_no_such_shm";
   assert(setenv("TMPDIR", "/c_aot_test_tmpdir", 1) == 0);
-  assert(strcmp(c_aot_temp_root(true, missing, buf, sizeof(buf)), "/c_aot_test_tmpdir") == 0);
-  assert(strcmp(c_aot_temp_root(false, missing, buf, sizeof(buf)), "/c_aot_test_tmpdir") == 0);
-  if (c_aot_is_writable_dir("/dev/shm")) {
-    assert(strcmp(c_aot_temp_root(true, "/dev/shm", buf, sizeof(buf)), "/dev/shm") == 0);
-    assert(strcmp(c_aot_temp_root(false, "/dev/shm", buf, sizeof(buf)), "/c_aot_test_tmpdir") == 0);
-  }
+  assert(strcmp(c_aot_temp_root(buf, sizeof(buf)), "/c_aot_test_tmpdir") == 0);
   unsetenv("TMPDIR");
   // unset: the system's temp directory, as rust's std::env::temp_dir() finds it
-  const char* fallback = c_aot_temp_root(true, missing, buf, sizeof(buf));
+  const char* fallback = c_aot_temp_root(buf, sizeof(buf));
 #if defined(__APPLE__)
   assert(fallback[0] == '/'); // the per-user temp directory
 #elif defined(__ANDROID__)
@@ -762,7 +871,7 @@ static void test_temp_root(void) {
   snprintf(kept, sizeof(kept), "%s", fallback);
   assert(setenv("TMPDIR", "", 1) == 0);
   char other[PATH_MAX];
-  assert(strcmp(c_aot_temp_root(false, missing, other, sizeof(other)), kept) == 0);
+  assert(strcmp(c_aot_temp_root(other, sizeof(other)), kept) == 0);
   if (saved) {
     setenv("TMPDIR", saved, 1);
     free(saved);
@@ -962,12 +1071,10 @@ static void test_temp_dir_cleanup(void) {
 #endif
   char base[1024];
   library_base(base, sizeof(base));
-  // where the base directory is in TMPDIR (TMP), only it is there, which
-  // stays, and holds nothing between compiles. with C_AOT_USE_SHM it is
-  // usually elsewhere (/dev/shm), and nothing goes in TMPDIR at all
-  bool base_in_dir = strncmp(base, dir, strlen(dir)) == 0;
-#define C_AOT_TEST_LEFT(dir_entries, base_entries) \
-  assert(base_in_dir ? count_entries(dir) == (dir_entries) && count_entries(base) == (base_entries) : count_entries(dir) == 0)
+  // the base directory is in TMPDIR (TMP): only it is there, which stays, and
+  // holds nothing between compiles
+  assert(strncmp(base, dir, strlen(dir)) == 0);
+#define C_AOT_TEST_LEFT(dir_entries, base_entries) assert(count_entries(dir) == (dir_entries) && count_entries(base) == (base_entries))
 
   // a failed compile leaves nothing behind
   struct c_aot_compile_result bad = compile("int f(void){ syntax error }");
@@ -1015,13 +1122,12 @@ static void test_temp_dir_cleanup(void) {
   C_AOT_TEST_LEFT(1, 0);
 #undef C_AOT_TEST_LEFT
 
-  // only a base directory made in dir is this test's to remove: elsewhere
-  // (/dev/shm) it is the real one, shared with other processes
+  // the base directory was made in dir, for this test
 #ifdef _WIN32
-  if (base_in_dir) RemoveDirectoryA(base);
+  RemoveDirectoryA(base);
   RemoveDirectoryA(dir);
 #else
-  if (base_in_dir) rmdir(base);
+  rmdir(base);
   rmdir(dir);
 #endif
 }
@@ -1066,12 +1172,13 @@ int main(void) {
   g_compiler = &g_resolved.value.compiler;
   assert(!exists(leftover));
   assert(g_compiler->type == C_AOT_COMPILER_EXECUTABLE);
-  printf("compiler: %s\n", g_compiler->value.executable.path);
+  printf("compiler: %s (%s files)\n", g_compiler->value.executable.path, g_compiler->value.executable.memory_files ? "memory" : "temp");
 
   test_no_alias();
   test_compile_error();
 #ifdef C_AOT_MEMORY_FILES
   test_reused_fd_number_does_not_alias();
+  test_memory_files_fall_back_to_temp_files();
 #endif
   test_resolution_diagnostics();
   test_memory_first_candidates_order();
@@ -1089,10 +1196,14 @@ int main(void) {
   test_source_need_not_be_nul_terminated();
   test_extra_args();
   test_large_and_empty_source();
+  test_compiles_both_ways();
 #ifndef _WIN32
   test_compiler_gets_a_private_tmpdir();
   test_base_dir_must_be_private();
   test_temp_root();
+#endif
+#ifdef _WIN32
+  test_base_dir_made_private_once();
 #endif
   test_sweep();
   test_temp_dir_cleanup(); // last: it changes the temp directory

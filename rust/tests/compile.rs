@@ -257,7 +257,64 @@ fn tcc_works_from_many_threads() {
     }
 }
 
-#[cfg(all(target_os = "linux", not(feature = "no_memory_files")))]
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_files_fall_back_to_temp_files() {
+    use std::os::unix::fs::PermissionsExt;
+    // a real compiler works with memory files
+    let direct = Compiler::resolve(&[Candidate::executable(compiler().path())]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(direct.memory_files());
+
+    let dir = std::env::temp_dir().join(format!("c_aot_test_fallback_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = |name: &str, body: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // a wrapper that writes to its stdout once the compiler is done corrupts a
+    // library in a memory file (its stdout), so resolving falls back to temp
+    // files, and that works. (Before the compiler, the linker's open of
+    // /dev/fd/1, with O_TRUNC, would wipe it.)
+    let noisy = script("noisy.sh", format!("#!/bin/sh\n\"{}\" \"$@\" || exit\necho 'not a library'\n", compiler().path().display()));
+    let fell = Compiler::resolve(&[Candidate::executable(&noisy)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fell.candidate(), 0);
+    assert!(!fell.memory_files());
+    assert_eq!(call_f(&fell.compile(&f_source("7")).unwrap()), 7);
+
+    // failing both ways: the report says how each went
+    let broken = script("broken.sh", "#!/bin/sh\necho nope >&2\nexit 1\n".to_owned());
+    let text = Compiler::resolve(&[Candidate::executable(&broken)]).unwrap_err().to_string();
+    let memory = text.find("with memory files: failed to compile the test program").expect(&text);
+    let files = text.find("with temp files: failed to compile the test program").expect(&text);
+    assert!(memory < files, "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The compile tests, for the compiler under test the other way too (on Linux
+/// memory files are the default; temp files are the fallback).
+#[cfg(target_os = "linux")]
+#[test]
+fn compiles_with_temp_files_and_memory_files() {
+    for memory in [true, false] {
+        let mut compiler = compiler().clone();
+        compiler.__set_memory_files(memory);
+        assert_eq!(compiler.memory_files(), memory);
+        let a = compiler.compile(&f_source("1")).unwrap();
+        let b = compiler.compile(&f_source("2")).unwrap();
+        assert_eq!((call_f(&a), call_f(&b)), (1, 2));
+        match compiler.compile(&format!("{EXPORT}int f(void){{ syntax error }}")) {
+            Err(Error::Compiler { stderr, .. }) => assert!(stderr.contains("error"), "{stderr}"),
+            other => panic!("{other:?}"),
+        }
+        let big = format!("{}{}", "/* padding */\n".repeat(1 << 16), f_source("3"));
+        assert_eq!(call_f(&compiler.compile(&big).unwrap()), 3);
+        compiler.compile("").unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn reused_fd_number_does_not_alias() {
     // -z nodelete: dropping the first library leaves it mapped, still known to
@@ -298,28 +355,19 @@ fn memory_first_candidates_order() {
     assert_eq!(with.len(), none.len() + 1);
     assert_eq!((&with[at], &with[at + 1]), (&tcc, &system));
 
-    if cfg!(all(target_os = "linux", feature = "use_shm")) {
-        // /dev/shm: the system compilers keep nothing on disk, so $CC and they
-        // come first, then the libtccs, then tcc as a program, last
-        assert_eq!(none[0], cc);
-        assert_eq!(with[0], cc);
-        assert_eq!(at + 2, with.len() - 1);
+    // the compilers' own temp files are on disk: only libtcc keeps nothing
+    // there, so they come first, before $CC
+    assert_eq!(at, 0);
+    if on_linux {
+        // tcc as a program stays last on Linux (its libraries may not load there)
+        assert_eq!(with[2], cc);
+        assert_eq!(none[1], cc);
         assert_eq!(with.last(), Some(&tcc_program));
     } else {
-        // the compilers' own temp files are on disk: only libtcc keeps nothing
-        // there, so they come first, before $CC
-        assert_eq!(at, 0);
-        if on_linux {
-            // tcc as a program stays last on Linux (its libraries may not load there)
-            assert_eq!(with[2], cc);
-            assert_eq!(none[1], cc);
-            assert_eq!(with.last(), Some(&tcc_program));
-        } else {
-            // elsewhere: tcc as a program right after the libtccs (it compiles fastest), then $CC
-            assert_eq!(with[2], tcc_program);
-            assert_eq!(with[3], cc);
-            assert_eq!((&none[1], &none[2]), (&tcc_program, &cc));
-        }
+        // elsewhere: tcc as a program right after the libtccs (it compiles fastest), then $CC
+        assert_eq!(with[2], tcc_program);
+        assert_eq!(with[3], cc);
+        assert_eq!((&none[1], &none[2]), (&tcc_program, &cc));
     }
     // tcc as a program is in the list exactly once, wherever it is
     assert_eq!(with.iter().filter(|c| **c == tcc_program).count(), 1);

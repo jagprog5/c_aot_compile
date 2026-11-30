@@ -34,8 +34,6 @@ fn compiler_gets_a_private_tmpdir() {
     let killed = script("killed.sh", "kill -KILL $$");
 
     let saved = std::env::var_os("TMPDIR");
-    // whether the base directory is in /dev/shm, not under TMPDIR
-    let shm = cfg!(all(target_os = "linux", feature = "use_shm"));
     for caller_sets_it in [false, true] {
         // SAFETY: this is the only test in this process.
         unsafe {
@@ -45,9 +43,8 @@ fn compiler_gets_a_private_tmpdir() {
                 std::env::remove_var("TMPDIR");
             }
         }
-        // where the per-user base directory goes: with use_shm, /dev/shm
-        // (if usable), whatever the caller set; else $TMPDIR, or /tmp. found
-        // the way the crate finds it, wherever that is
+        // where the per-user base directory goes: $TMPDIR, or /tmp. found the
+        // way the crate finds it
         let expected = format!("{}/", c_aot_compile::__base_dir().unwrap_or_else(|e| panic!("{e}")).display());
 
         let check = || {
@@ -67,10 +64,9 @@ fn compiler_gets_a_private_tmpdir() {
         check();
     }
 
-    // without /dev/shm, the base directory is under TMPDIR: if it isn't a
-    // real directory, owned by this user and private, compiling fails rather
-    // than work elsewhere
-    if !shm {
+    // the base directory is under TMPDIR: if it isn't a real directory, owned
+    // by this user and private, compiling fails rather than work elsewhere
+    {
         let root = dir.join("root");
         std::fs::create_dir(&root).unwrap();
         // SAFETY: this is the only test in this process.

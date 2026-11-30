@@ -9,7 +9,12 @@
  * with -ldl -lpthread on linux with glibc < 2.34 (nothing extra newer, or on
  * macos or windows). _GNU_SOURCE is defined here if
  * missing, but only works if this header comes before any system header;
- * otherwise define it yourself.
+ * otherwise define it yourself. on 32-bit linux with glibc, build your
+ * program with -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64 (glibc 2.34 and later):
+ * with the default 32-bit time_t, timestamps after 2038 can't be read, and
+ * the sweep of leftover temp directories (see "temporary directories") can't
+ * run. compiling works either way. 64-bit systems, musl 1.2 and later, macos
+ * and windows need nothing.
  *
  * usage: resolve a compiler once (a preset: c_aot_compiler_resolve_fast or
  * c_aot_compiler_resolve_memory_first, or your own list of candidates), then
@@ -52,10 +57,10 @@
  *   the result is destroyed, since a loaded dll can't be deleted). setting
  *   these variables is the only change to the compiler's environment.
  * - the private directories are in one base directory per user:
- *   <tmp>/<C_AOT_TEMP_NAME>-<uid> (0700), where <tmp> is TMPDIR (or /tmp), or
- *   /dev/shm with C_AOT_USE_SHM (linux, if it is a writable directory), and
- *   <uid> is the user's numeric user id (id -u), so each user has one of their
- *   own; %TEMP%\<C_AOT_TEMP_NAME>-<sid> on windows (the user's security id, and
+ *   <tmp>/<C_AOT_TEMP_NAME>-<uid> (0700), where <tmp> is the system's temp
+ *   directory (TMPDIR if set; else the per-user temp directory on macos,
+ *   /data/local/tmp on android, /tmp elsewhere), and <uid> is the user's
+ *   numeric user id (id -u), so each user has one of their own; %TEMP%\<C_AOT_TEMP_NAME>-<sid> on windows (the user's security id, and
  *   made accessible to that user only). if the process dies during a compile,
  *   its private directory is left there, and a later process's first compile
  *   removes it once it is old enough. see "temporary directories" below.
@@ -64,19 +69,17 @@
  *   file, by the path /dev/fd/1, and the library is loaded from
  *   /proc/self/fd/<fd>. so a compiler program (or a wrapper around one, such as
  *   a CC script) must not write anything to its stdout: that would land in the
- *   library and corrupt it (resolving then fails with "invalid ELF header").
- *   compilers don't, and their diagnostics go to stderr. a wrapper that does
- *   can redirect its own output to stderr, or use C_AOT_NO_MEMORY_FILES.
- *   memory files are required: without memfd_create or /dev/fd, compiling
- *   fails, and resolving moves on to the next candidate. define
- *   C_AOT_NO_MEMORY_FILES to have them as files in the private directory, as
- *   everywhere else. the compiler's own temp files are files on disk either
- *   way, unless C_AOT_USE_SHM puts the base directory in /dev/shm.
- * - everywhere else (macos, other unix, windows), and on linux with
- *   C_AOT_NO_MEMORY_FILES: the source and the library are files in the
- *   private directory. these systems have no memory file a compiler can open
- *   by path. to keep the files in memory anyway, point TMPDIR at a memory file
- *   system (or, on linux, define C_AOT_USE_SHM).
+ *   library and corrupt it. compilers don't, and their diagnostics go to
+ *   stderr. resolving tries every compiler program with memory files first,
+ *   and if its test program fails that way (no memfd_create or /dev/fd, a
+ *   wrapper that writes to stdout, a linker that can't write to /dev/fd/1), it
+ *   tries the same candidate again with files in the private directory, as
+ *   everywhere else, before moving on to the next candidate. the resolved
+ *   compiler says which it uses (c_aot_compiler_executable.memory_files). the
+ *   compiler's own temp files are files under <tmp> either way.
+ * - everywhere else (macos, other unix, windows): the source and the library
+ *   are files in the private directory. these systems have no memory file a
+ *   compiler can open by path.
  * between the compiler exiting and dlopen, a process running as the same user
  * could modify a library on disk. a memory file has no path to open by.
  *
@@ -102,25 +105,16 @@
 #define _GNU_SOURCE
 #endif
 
-// two independent linux settings, both about where the files of a compile by a
-// compiler program are (see "files" above, and "temporary directories"):
-// - memory files, on by default: the source and the library are handed to
-//   the compiler as memory files (memfd_create), and never touch disk. define
-//   C_AOT_NO_MEMORY_FILES to have them as files in the private directory, as
-//   every other system does.
-// - /dev/shm, off by default: define C_AOT_USE_SHM to put the base directory
-//   in /dev/shm (a memory file system) rather than under TMPDIR, so that the
-//   compiler's own temp files stay in memory too. caution: see "temporary
-//   directories" on what a crash leaves behind there, which is memory.
-//   known and accepted, for this advanced, non-default combination: with
-//   C_AOT_NO_MEMORY_FILES as well, the library is a file in /dev/shm, loaded
-//   from there, which fails where /dev/shm is mounted noexec (docker's
-//   default, many hardened systems)
-#if defined(__linux__) && !defined(C_AOT_NO_MEMORY_FILES)
-#define C_AOT_MEMORY_FILES 1
+// both were removed: memory files are always tried first on linux (with
+// files as the fallback, per candidate, see "files" above), and the base
+// directory is never put in /dev/shm, where what a crash leaves takes memory
+#if defined(C_AOT_NO_MEMORY_FILES) || defined(C_AOT_USE_SHM)
+#error "C_AOT_NO_MEMORY_FILES and C_AOT_USE_SHM no longer exist: see \"files\" at the top of c_aot_compile.h"
 #endif
-#if defined(__linux__) && defined(C_AOT_USE_SHM)
-#define C_AOT_SHM 1
+
+// internal: linux, where a compiler program can be handed memory files
+#if defined(__linux__)
+#define C_AOT_MEMORY_FILES 1
 #endif
 
 #include <stdarg.h>
@@ -315,6 +309,10 @@ struct c_aot_compiler_executable {
   char* path;
   // the candidate's extra args: a NULL terminated list, or NULL for none. malloc'd
   char** args;
+  // linux: true if the source and the library are memory files, false if
+  // they are files in the private directory (resolving tried memory files
+  // first, and they failed the test program). always false elsewhere
+  bool memory_files;
 };
 
 struct c_aot_compiler_tcc {
@@ -631,11 +629,6 @@ static char** c_aot_environ_with(const char* name, const char* value) {
   return copy;
 }
 
-static bool c_aot_is_writable_dir(const char* path) {
-  struct stat st;
-  return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK | X_OK) == 0;
-}
-
 // empties the directory open as fd (and closes fd): everything in it,
 // subdirectories too, without following symlinks. depth bounds the recursion.
 // known and accepted: it deletes while reading the directory, which some file
@@ -725,21 +718,14 @@ static void c_aot_remove_dir(const char* dir) {
 // matters if a program sets a very short one, which can then remove another
 // program's long compile.
 //
-// caution, with C_AOT_USE_SHM: /dev/shm is memory. a leftover there takes
-// memory for up to the leftover age (or until reboot), so a program that
-// crashes during compiles again and again, say a system service restarted in
-// a loop, can fill memory with them. that is unlikely (it takes a crash during
-// a compile each time), but consider a shorter leftover age, or leaving /dev/shm
-// off, for such a program.
-//
 // the base directory's name is predictable, so another user on the same
 // machine can make it first. compiling then fails until it is removed: a
 // compile never writes into a directory someone else controls.
 //
 // the base directory, one per user, is made when first needed and never
 // removed: <tmp>/<C_AOT_TEMP_NAME>-<uid> (unix, mode 0700, where <tmp> is
-// TMPDIR or /tmp, or /dev/shm with C_AOT_USE_SHM if it is usable, and <uid> is
-// the user's numeric user id, so each user has one of their own), or
+// the system's temp directory, see c_aot_temp_root, and <uid> is the user's
+// numeric user id, so each user has one of their own), or
 // %TEMP%\<C_AOT_TEMP_NAME>-<sid> (windows: the user's security id, and made
 // accessible to that user only, in case TMP / TEMP is a shared directory). if
 // it isn't a real directory owned by this user (unix: and private), compiling
@@ -787,7 +773,11 @@ static SRWLOCK c_aot_sweep_mutex = SRWLOCK_INIT;
 static pthread_mutex_t c_aot_sweep_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
-// true only the first time it is called
+// true only the first time it is called: a process sweeps at most once, at its
+// first compile by a compiler program, even if that sweep can't run (the
+// reference time can't be read, see c_aot_dir_time). deliberately: the sweep
+// is a passive cleanup that a later process does as well, not something to
+// retry on every compile
 static bool c_aot_sweep_first(void) {
 #ifdef _WIN32
   AcquireSRWLockExclusive(&c_aot_sweep_mutex);
@@ -902,6 +892,45 @@ static bool c_aot_win_owner_ok(PSID owner, const TOKEN_USER* user, const TOKEN_O
   return false;
 }
 
+// do the access lists a and b say the same: the same entries, in the same
+// order? by what each entry means (its type, flags, access mask and sid), not
+// byte for byte: windows doesn't promise to hand a stored list back with the
+// size and layout it was given
+static bool c_aot_win_same_acl(PACL a, PACL b) {
+  ACL_SIZE_INFORMATION info_a, info_b;
+  if (!a || !b || !GetAclInformation(a, &info_a, sizeof(info_a), AclSizeInformation) ||
+      !GetAclInformation(b, &info_b, sizeof(info_b), AclSizeInformation) || info_a.AceCount != info_b.AceCount) {
+    return false;
+  }
+  for (DWORD i = 0; i < info_a.AceCount; ++i) {
+    void* x = NULL;
+    void* y = NULL;
+    if (!GetAce(a, i, &x) || !GetAce(b, i, &y)) {
+      return false;
+    }
+    const ACE_HEADER* hx = (const ACE_HEADER*)x;
+    const ACE_HEADER* hy = (const ACE_HEADER*)y;
+    if (hx->AceType != hy->AceType || hx->AceFlags != hy->AceFlags) {
+      return false;
+    }
+    if (hx->AceType == ACCESS_ALLOWED_ACE_TYPE || hx->AceType == ACCESS_DENIED_ACE_TYPE) {
+      // the same layout: a mask, then the sid
+      const ACCESS_ALLOWED_ACE* ex = (const ACCESS_ALLOWED_ACE*)x;
+      const ACCESS_ALLOWED_ACE* ey = (const ACCESS_ALLOWED_ACE*)y;
+      if (ex->Mask != ey->Mask || !EqualSid((PSID)&ex->SidStart, (PSID)&ey->SidStart)) {
+        return false;
+      }
+    } else if (hx->AceSize != hy->AceSize || memcmp(x, y, hx->AceSize) != 0) {
+      return false; // a kind the private list never has: then only identical counts
+    }
+  }
+  return true;
+}
+
+// how many times c_aot_base_dir made the base directory private (set its
+// access list), for the tests: once it is, compiles leave it be
+static volatile LONG c_aot_win_made_private = 0;
+
 // the base directory, %TEMP%\<C_AOT_TEMP_NAME>-<the user's sid> (made if
 // missing), into base. known and accepted: the name is long (about 80
 // characters), and paths here are limited to MAX_PATH, so a very long %TEMP%
@@ -978,10 +1007,14 @@ static bool c_aot_base_dir(char* base, size_t size, struct c_aot_compile_result*
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD revision = 0;
     if (GetSecurityDescriptorDacl(private_sd, &present, &dacl, &defaulted)) {
-      bool already = dacl && existing_dacl && GetSecurityDescriptorControl(existing_sd, &control, &revision) && (control & SE_DACL_PROTECTED) &&
-                     existing_dacl->AclSize == dacl->AclSize && memcmp(existing_dacl, dacl, dacl->AclSize) == 0;
-      rc = already ? ERROR_SUCCESS
-                   : SetSecurityInfo(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, dacl, NULL);
+      bool already = GetSecurityDescriptorControl(existing_sd, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+                     c_aot_win_same_acl(existing_dacl, dacl);
+      if (already) {
+        rc = ERROR_SUCCESS;
+      } else {
+        InterlockedIncrement(&c_aot_win_made_private);
+        rc = SetSecurityInfo(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, dacl, NULL);
+      }
     }
     if (rc != ERROR_SUCCESS) {
       SetLastError(rc); // SetSecurityInfo returns its error, for C_AOT_ERRNO
@@ -1059,20 +1092,14 @@ static void c_aot_sweep(const char* base, int64_t reference) {
 #else // !_WIN32
 
 // the directory the base directory goes in (into buf, which it returns, or
-// a constant string): with use_shm (C_AOT_USE_SHM), shm (/dev/shm, a memory
-// file system) if it is a writable directory, even if TMPDIR is set. else,
-// and where shm isn't usable (aws lambda has no /dev/shm), the system's temp
-// directory, found as rust's std::env::temp_dir() does, so that the rust
-// crate finds the same one: TMPDIR if set (and not empty, unlike std); else,
-// on apple systems, the per-user temp directory (confstr
-// _CS_DARWIN_USER_TEMP_DIR); else /data/local/tmp on android, /tmp elsewhere.
-// known and accepted: where /dev/shm is the only writable directory (a
-// container with a read-only root file system), that takes TMPDIR=/dev/shm or
-// C_AOT_USE_SHM; it isn't found on its own
-static const char* c_aot_temp_root(bool use_shm, const char* shm, char* buf, size_t size) {
-  if (use_shm && c_aot_is_writable_dir(shm)) {
-    return shm;
-  }
+// a constant string): the system's temp directory, found as rust's
+// std::env::temp_dir() does, so that the rust crate finds the same one:
+// TMPDIR if set (and not empty, unlike std); else, on apple systems, the
+// per-user temp directory (confstr _CS_DARWIN_USER_TEMP_DIR); else
+// /data/local/tmp on android, /tmp elsewhere. known and accepted: where that
+// isn't writable (a container with a read-only root file system), compiling
+// fails until TMPDIR names a directory that is
+static const char* c_aot_temp_root(char* buf, size_t size) {
   const char* root = c_aot_getenv("TMPDIR");
   if (root && root[0]) {
     return root;
@@ -1324,7 +1351,9 @@ static char* c_aot_win_append_arg(char* out, const char* arg) {
   return out;
 }
 
-static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t source_size, const char* c_compiler, const char* const* compiler_args) {
+static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t source_size, const char* c_compiler, const char* const* compiler_args,
+                                                    bool memory_files) {
+  (void)memory_files; // windows has none
   struct c_aot_compile_result result;
   c_aot_result_init(&result);
 
@@ -1651,7 +1680,10 @@ static void* c_aot_dlopen_fd(int fd, char* reason, size_t reason_size) {
 }
 #endif // C_AOT_MEMORY_FILES
 
-static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t source_size, const char* c_compiler, const char* const* compiler_args) {
+// memory_files: the source and the library as memory files (linux only;
+// false elsewhere), else as files in the private directory
+static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t source_size, const char* c_compiler, const char* const* compiler_args,
+                                                    bool memory_files) {
   struct c_aot_compile_result result;
   c_aot_result_init(&result);
 
@@ -1675,34 +1707,34 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   char src_path[PATH_MAX]; // in tmp_dir (without memory files)
   char lib_path[PATH_MAX]; // what the compiler is told to write to
 
-  // linux: the source and the library are memory files, so neither touches
-  // disk. the compiler writes the library to its stdout, a memory file, by
-  // the path /dev/fd/1. they are required: if the system has none, compiling
-  // fails (and resolving moves on to the next candidate) rather than write
-  // files. elsewhere, or with C_AOT_NO_MEMORY_FILES, they are files in the
+  // linux, with memory_files: the source and the library are memory files, so
+  // neither touches disk. the compiler writes the library to its stdout, a
+  // memory file, by the path /dev/fd/1. if the system has none, this compile
+  // fails (resolving then tries files). otherwise they are files in the
   // private directory
 #ifdef C_AOT_MEMORY_FILES
-  const bool in_memory = true;
+  const bool in_memory = memory_files;
 #else
   const bool in_memory = false;
+  (void)memory_files;
 #endif
   int mem_lib_fd = -1; // the library's memory file, the compiler's stdout
 #ifdef C_AOT_MEMORY_FILES
-  src_fd = c_aot_fd_high(c_aot_memfd("c_aot_source"));
-  if (src_fd != -1) {
-    mem_lib_fd = c_aot_fd_high(c_aot_memfd("c_aot_library"));
-  }
-  if (src_fd == -1 || mem_lib_fd == -1) {
-    c_aot_set_err(&result, "creating memory files: %s (define C_AOT_NO_MEMORY_FILES to use files)\n", C_AOT_ERRNO);
-    goto end;
-  }
-  {
+  if (in_memory) {
+    src_fd = c_aot_fd_high(c_aot_memfd("c_aot_source"));
+    if (src_fd != -1) {
+      mem_lib_fd = c_aot_fd_high(c_aot_memfd("c_aot_library"));
+    }
+    if (src_fd == -1 || mem_lib_fd == -1) {
+      c_aot_set_err(&result, "creating memory files: %s\n", C_AOT_ERRNO);
+      goto end;
+    }
     // the compiler writes through /dev/fd/1: check /dev/fd with a memory file
     // just made (not /dev/fd/0, which is missing if this process closed stdin)
     char fd_path[32];
     snprintf(fd_path, sizeof(fd_path), "/dev/fd/%d", src_fd);
     if (access(fd_path, F_OK) != 0) {
-      c_aot_set_err(&result, "memory files need /dev/fd, which is missing (define C_AOT_NO_MEMORY_FILES to use files)\n");
+      c_aot_set_err(&result, "memory files need /dev/fd, which is missing\n");
       goto end;
     }
   }
@@ -1713,13 +1745,8 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     // compiler's TMPDIR, and gcc and clang write their object file there
     // anyway. so there is deliberately no route without one, even where only
     // the source and library would have been in memory
-#ifdef C_AOT_SHM
-    const bool use_shm = true;
-#else
-    const bool use_shm = false;
-#endif
     char root_buf[PATH_MAX];
-    const char* root = c_aot_temp_root(use_shm, "/dev/shm", root_buf, sizeof(root_buf));
+    const char* root = c_aot_temp_root(root_buf, sizeof(root_buf));
     if (!c_aot_base_dir(root, base, sizeof(base), &result)) {
       goto end;
     }
@@ -2363,7 +2390,8 @@ static bool c_aot_probe(const struct c_aot_compiler* compiler, const char* test_
   if (compiler->type == C_AOT_COMPILER_TCC) {
     result = c_aot_compile_tcc(compiler, source, source_size);
   } else {
-    result = c_aot_compile_exec(source, source_size, compiler->value.executable.path, (const char* const*)compiler->value.executable.args);
+    result = c_aot_compile_exec(source, source_size, compiler->value.executable.path, (const char* const*)compiler->value.executable.args,
+                                compiler->value.executable.memory_files);
   }
   bool ok = false;
   if (result.type != C_AOT_COMPILE_OK) {
@@ -2398,19 +2426,12 @@ enum { C_AOT_PRESET_CANDIDATES_MAX = 12 };
 // compiled code in memory matters most, then speed. writes them to out (room for
 // C_AOT_PRESET_CANDIDATES_MAX) and returns how many. it is a priority, not a
 // guarantee: where only a compiler program that writes temporary files exists
-// that program is still used, last. what writes nothing to disk: libtcc, and,
-// on linux with C_AOT_USE_SHM, the compilers below, whose source and library
-// are memory files (or files in /dev/shm) and whose own temporary files go in
-// a private directory in /dev/shm. the order:
-// - linux with C_AOT_USE_SHM: $CC, then cc, gcc, clang (nothing touches disk),
-//   then your bundled libtcc and the system's as the fallback, then tcc as a
-//   program, last.
-// - everywhere else (linux by default, macos, windows, other unix): your
-//   bundled libtcc and the system's first (the only option that never touches
-//   disk there), then tcc as a program (it compiles fastest; last on linux),
-//   then $CC, then cc, gcc, clang (windows: gcc, clang, cc). on linux by
-//   default the compilers' source and library are memory files, but their own
-//   temporary files are on disk.
+// that program is still used, last. only libtcc writes nothing to disk, so
+// the order is: your bundled libtcc and the system's first, then tcc as a
+// program (it compiles fastest; last on linux), then $CC, then cc, gcc, clang
+// (windows: gcc, clang, cc). on linux the compilers' source and library are
+// memory files where they can be (see "files" at the top), but their own
+// temporary files are on disk.
 // why tcc as a program is last on linux: a tcc older than mob@772dc70d
 // (2026-11-26; that includes 0.9.27, the last release, and so most installed
 // ones) builds libraries with no PT_GNU_STACK header, which the loader reads as
@@ -2436,19 +2457,6 @@ static inline size_t c_aot_memory_first_candidates(struct c_aot_candidate* out, 
   static const char system_tcc[] = "libtcc.so";
 #endif
   size_t n = 0;
-#ifdef C_AOT_SHM
-  // the system compilers keep nothing on disk: they come first. (decided at
-  // build time: where /dev/shm turns out unusable at run time, their temp
-  // files go under TMPDIR, yet they still come first. known and accepted)
-  out[n++] = c_aot_candidate_env("CC", NULL);
-  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-    out[n++] = c_aot_candidate_executable(names[i], NULL);
-  }
-  if (bundled_tcc_library) {
-    out[n++] = c_aot_candidate_tcc_library(bundled_tcc_library, NULL, NULL);
-  }
-  out[n++] = c_aot_candidate_tcc_library(system_tcc, NULL, NULL);
-#else
   // only libtcc keeps nothing on disk: it comes first
   if (bundled_tcc_library) {
     out[n++] = c_aot_candidate_tcc_library(bundled_tcc_library, NULL, NULL);
@@ -2461,7 +2469,6 @@ static inline size_t c_aot_memory_first_candidates(struct c_aot_candidate* out, 
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
     out[n++] = c_aot_candidate_executable(names[i], NULL);
   }
-#endif
 #ifdef __linux__
   out[n++] = c_aot_candidate_executable("tcc", NULL); // last, see above
 #endif
@@ -2590,10 +2597,26 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve(const struct c_
     attempt.candidate = i;
     if (!attempt.value.executable.path || !c_aot_copy_args(args, &attempt.value.executable.args)) {
       c_aot_text_add(&report, "out of memory");
-    } else if (c_aot_probe(&attempt, c->test_source, &report)) {
-      compiler = attempt;
-      found = true;
-      continue;
+    } else {
+      // linux: memory files first, then files in the private directory. the
+      // report then says how each went
+#ifdef C_AOT_MEMORY_FILES
+      static const bool modes[] = {true, false};
+#else
+      static const bool modes[] = {false};
+#endif
+      enum { num_modes = sizeof(modes) / sizeof(modes[0]) };
+      for (size_t m = 0; m < num_modes && !found; ++m) {
+        attempt.value.executable.memory_files = modes[m];
+        if (num_modes > 1) {
+          c_aot_text_add(&report, "\n    %s: ", modes[m] ? "with memory files" : "with temp files");
+        }
+        found = c_aot_probe(&attempt, c->test_source, &report);
+      }
+      if (found) {
+        compiler = attempt;
+        continue;
+      }
     }
     free(attempt.value.executable.path);
     c_aot_free_args(attempt.value.executable.args);
@@ -2690,8 +2713,8 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve_memory_first(co
 //   influenced source, #include "/secret" can leak file fragments through it.
 // - the source and the compiled code are not hidden from the user running the
 //   program: on windows the source is a file while the compiler runs and the
-//   library a file while it is loaded (macos, C_AOT_NO_MEMORY_FILES: both
-//   during the compile), readable by that user and by administrators. memory
+//   library a file while it is loaded (macos, other unix, and linux with a
+//   compiler that can't use memory files: both during the compile), readable by that user and by administrators. memory
 //   files can be opened through /proc, and loaded code read from memory.
 //   don't use this to keep c code secret from whoever runs it.
 // - SIGCHLD must not be ignored / children not reaped elsewhere (waitpid would
@@ -2699,7 +2722,8 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve_memory_first(co
 static struct c_aot_compile_result c_aot_compile(const struct c_aot_compiler* compiler, const char* source, size_t source_size) {
   switch (compiler->type) {
   case C_AOT_COMPILER_EXECUTABLE:
-    return c_aot_compile_exec(source, source_size, compiler->value.executable.path, (const char* const*)compiler->value.executable.args);
+    return c_aot_compile_exec(source, source_size, compiler->value.executable.path, (const char* const*)compiler->value.executable.args,
+                              compiler->value.executable.memory_files);
   case C_AOT_COMPILER_TCC:
     return c_aot_compile_tcc(compiler, source, source_size);
   }
