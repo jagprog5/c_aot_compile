@@ -665,6 +665,13 @@ mod sys {
     /// returns.
     pub fn keep_only_library(_dir: &Path) {}
 
+    /// `path` as a C string for libtcc: its bytes as they are (a Unix path
+    /// needn't be UTF-8), as the C header passes them. An error (why) if it
+    /// has a NUL byte.
+    pub fn c_path(path: &Path) -> Result<CString, &'static str> {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| "contains a NUL byte")
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -710,6 +717,20 @@ mod sys {
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
         fn GetTempPathW(size: u32, buffer: *mut u16) -> u32;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn AreFileApisANSI() -> i32;
+        fn GetACP() -> u32;
+        fn GetOEMCP() -> u32;
+        fn WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: *const u16,
+            wide_len: i32,
+            out: *mut u8,
+            out_len: i32,
+            default_char: *const u8,
+            used_default: *mut i32,
+        ) -> i32;
         fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
     }
 
@@ -895,17 +916,63 @@ mod sys {
         }
     }
 
-    /// The temp directory, as the C header finds it (`GetTempPath`: TMP, then
-    /// TEMP, ...), so both find the same base directory.
+    /// The temp directory, as the C header finds it, so both find the same
+    /// base directory, and as `std::env::temp_dir()` does: `GetTempPath2W`
+    /// where Windows has it (it gives processes running as SYSTEM a directory
+    /// of their own), else `GetTempPathW` (TMP, then TEMP, ...). Of any
+    /// length, and made absolute and normalized (see [`long_path`]).
     fn temp_root() -> io::Result<PathBuf> {
         use std::os::windows::ffi::OsStringExt;
-        let mut buffer = vec![0u16; 1024];
-        // SAFETY: the buffer holds buffer.len() u16s.
-        let n = unsafe { GetTempPathW(buffer.len() as u32, buffer.as_mut_ptr()) } as usize;
-        if n == 0 || n >= buffer.len() {
-            return Err(io::Error::last_os_error());
+        type GetTempPath = unsafe extern "system" fn(u32, *mut u16) -> u32;
+        // SAFETY: a NUL terminated name, and kernel32 is always loaded.
+        let newer = unsafe { GetProcAddress(GetModuleHandleW(wide(OsStr::new("kernel32.dll")).as_ptr()), c"GetTempPath2W".as_ptr()) };
+        let get_temp_path: GetTempPath = if newer.is_null() {
+            GetTempPathW
+        } else {
+            // SAFETY: GetTempPath2W has GetTempPathW's signature.
+            unsafe { std::mem::transmute::<*mut c_void, GetTempPath>(newer) }
+        };
+        // call, and if it says it needs more room, make it and call again
+        let mut size = 261usize;
+        for _ in 0..8 {
+            let mut buffer = vec![0u16; size];
+            // SAFETY: the buffer holds size u16s.
+            let n = unsafe { get_temp_path(size as u32, buffer.as_mut_ptr()) } as usize;
+            if n == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if n < size {
+                return std::path::absolute(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])));
+            }
+            size = n; // the room it needs, with the NUL
         }
-        Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])))
+        Err(io::Error::other("the temp directory kept changing length"))
+    }
+
+    /// The form of `path`, NUL terminated, to hand this crate's own raw calls
+    /// of Windows' file functions (never the compiler): an absolute path long
+    /// enough to hit their old limit (MAX_PATH, or MAX_PATH - 12 for
+    /// `CreateDirectoryW`) gets the `\\?\` prefix (`\\?\C:\...`,
+    /// `\\?\UNC\server\share\...`), with which they take any length, as the C
+    /// header does (std does the same in its own calls). `path` must then be
+    /// normalized, as `std::path::absolute` makes it, since Windows takes a
+    /// prefixed path as it is. A shorter path, a relative one, or one
+    /// prefixed already: as it is.
+    fn long_path(path: &Path) -> Vec<u16> {
+        let w: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let unit = |c: char| c as u16;
+        let starts = |prefix: &str| w.len() >= prefix.len() && w.iter().zip(prefix.encode_utf16()).all(|(a, b)| *a == b);
+        let drive = w.len() >= 3 && w[1] == unit(':') && w[2] == unit('\\');
+        let unc = starts("\\\\");
+        let as_it_is = w.len() < 260 - 12 || !(drive || unc) || w.contains(&unit('/')) || starts("\\\\?\\") || starts("\\\\.\\");
+        let prefixed: Vec<u16> = if as_it_is {
+            w
+        } else if unc {
+            "\\\\?\\UNC".encode_utf16().chain(w[1..].iter().copied()).collect() // \\server -> \\?\UNC\server
+        } else {
+            "\\\\?\\".encode_utf16().chain(w).collect()
+        };
+        prefixed.into_iter().chain([0]).collect()
     }
 
     /// This process's token information `class` (TOKEN_USER, TOKEN_OWNER), in
@@ -954,11 +1021,8 @@ mod sys {
     }
 
     /// The per-user base directory (see "temporary directories"),
-    /// `%TEMP%\<NAME>-<the user's SID>`, made if missing. Known and accepted:
-    /// the name is long (about 80 characters), and Windows paths are often
-    /// limited to MAX_PATH (the compilers' own are), so a very long %TEMP%
-    /// (over about 130 characters) can make compiles fail for want of room.
-    /// Like Unix's `<uid>`, the SID gives each user one of their own, even if
+    /// `%TEMP%\<NAME>-<the user's SID>`, made if missing, at any length (a
+    /// compiler may still have limits of its own). Like Unix's `<uid>`, the SID gives each user one of their own, even if
     /// TMP / TEMP is a shared directory. It is made private: only this user has
     /// access, and that is inherited by everything in it. An error if it can't
     /// be made, isn't a real directory, or someone else owns it.
@@ -1005,7 +1069,7 @@ mod sys {
             inherit_handle: 0,
         };
         // SAFETY: a NUL terminated path, and valid security attributes.
-        let made = unsafe { CreateDirectoryW(wide(base.as_os_str()).as_ptr(), &attributes) } != 0;
+        let made = unsafe { CreateDirectoryW(long_path(&base).as_ptr(), &attributes) } != 0;
         let error = io::Error::last_os_error();
         if !made && error.kind() != io::ErrorKind::AlreadyExists {
             return Err(err("creating the temp base directory")(error));
@@ -1127,13 +1191,19 @@ mod sys {
         load(path)
     }
 
+    /// Loads the library at `path`. A relative path or a bare name goes to
+    /// the loader as it is (it searches for it); an absolute one may be long
+    /// (see [`long_path`]).
     pub fn load(path: &Path) -> Result<NonNull<c_void>, String> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
+        if path.as_os_str().encode_wide().any(|c| c == 0) {
             // it would silently cut the path short
             return Err("the path contains a NUL character".to_owned());
         }
-        let wide: Vec<u16> = wide.into_iter().chain([0]).collect();
+        let wide = if path.is_absolute() {
+            long_path(&std::path::absolute(path).map_err(|e| e.to_string())?)
+        } else {
+            wide(path.as_os_str())
+        };
         // SAFETY: wide is NUL terminated.
         let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
         NonNull::new(handle).ok_or_else(|| io::Error::last_os_error().to_string())
@@ -1163,6 +1233,50 @@ mod sys {
     /// the library.
     pub fn keep_only_library(dir: &Path) {
         empty_dir(dir, Some(LIB_NAME));
+    }
+
+    /// `path` as a C string for libtcc, which opens files with the `*A`
+    /// functions: in their code page (as the C header has its `char` paths),
+    /// exactly. An error (why) if a character has no exact equivalent there
+    /// (rather than one changed to `?` or a look-alike, which would name
+    /// another path), or it has a NUL.
+    pub fn c_path(path: &Path) -> Result<CString, &'static str> {
+        const CP_ACP: u32 = 0;
+        const CP_OEMCP: u32 = 1;
+        const CP_UTF8: u32 = 65001;
+        const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
+        const WC_ERR_INVALID_CHARS: u32 = 0x80;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err("contains a NUL character");
+        }
+        if wide.is_empty() {
+            return Ok(CString::default());
+        }
+        let not_held = "has a character the system's code page can't hold";
+        // SAFETY: no arguments.
+        let code_page = if unsafe { AreFileApisANSI() } != 0 { CP_ACP } else { CP_OEMCP };
+        // SAFETY: no arguments.
+        let actual = unsafe { if code_page == CP_ACP { GetACP() } else { GetOEMCP() } };
+        // UTF-8 holds everything but a lone surrogate, and takes no default character
+        let utf8 = actual == CP_UTF8;
+        let flags = if utf8 { WC_ERR_INVALID_CHARS } else { WC_NO_BEST_FIT_CHARS };
+        let mut used_default = 0i32;
+        let check = if utf8 { std::ptr::null_mut() } else { &mut used_default as *mut i32 };
+        let len = i32::try_from(wide.len()).map_err(|_| "is too long")?;
+        let null = std::ptr::null();
+        // SAFETY: wide holds len u16s; asks for the size only.
+        let size = unsafe { WideCharToMultiByte(code_page, flags, wide.as_ptr(), len, std::ptr::null_mut(), 0, null, check) };
+        if size <= 0 || used_default != 0 {
+            return Err(not_held);
+        }
+        let mut out = vec![0u8; size as usize];
+        // SAFETY: out holds size bytes.
+        let written = unsafe { WideCharToMultiByte(code_page, flags, wide.as_ptr(), len, out.as_mut_ptr(), size, null, check) };
+        if written != size || used_default != 0 {
+            return Err(not_held);
+        }
+        CString::new(out).map_err(|_| not_held)
     }
 }
 
@@ -1574,10 +1688,16 @@ fn has_dir_separator(s: &OsStr) -> bool {
     s.to_string_lossy().contains(DIR_SEPARATORS)
 }
 
+/// A regular file (links followed) that this user may run: `access(X_OK)`,
+/// as the C header checks, not just an x bit, which may be someone else's
+/// (a mode 0700 compiler of another user). Such a file is skipped, as a shell
+/// skips it, rather than picked and then failing to start.
 #[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(p.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a NUL terminated path.
+    p.metadata().is_ok_and(|m| m.is_file()) && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0
 }
 
 #[cfg(windows)]
@@ -1810,12 +1930,16 @@ impl Tcc {
 }
 
 /// The directory of the libtcc at `library_path`, if tcc's support files are
-/// in it (`libtcc1.a`, or `lib/libtcc1.a` as on Windows). Otherwise (also for a
-/// bare name, whose directory isn't known) `None`: tcc then uses its own
-/// built-in location, which is right for an installed tcc.
+/// in it (`libtcc1.a`, or `lib/libtcc1.a` as on Windows), made absolute:
+/// tcc is given it on every compile, and a relative one would then mean
+/// something else once the current directory changes (it is kept as given
+/// only if it can't be made absolute). Otherwise (also for a bare name, whose
+/// directory isn't known) `None`: tcc then uses its own built-in location,
+/// which is right for an installed tcc.
 fn support_files_next_to(library_path: &Path) -> Option<PathBuf> {
     let dir = library_path.parent().filter(|d| !d.as_os_str().is_empty())?;
-    (dir.join("libtcc1.a").is_file() || dir.join("lib").join("libtcc1.a").is_file()).then(|| dir.to_path_buf())
+    (dir.join("libtcc1.a").is_file() || dir.join("lib").join("libtcc1.a").is_file())
+        .then(|| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
 }
 
 /// Code compiled in memory by tcc. The state owns the code.
@@ -1869,8 +1993,7 @@ fn compile_tcc(tcc: &Arc<Tcc>, source: &str) -> Result<Library, Error> {
         unsafe {
             (api.set_error_func)(state_ptr, (&mut errors as *mut Vec<u8>).cast(), Some(on_tcc_error));
             if let Some(dir) = &tcc.support_dir {
-                let dir = CString::new(dir.as_os_str().to_string_lossy().as_bytes())
-                    .map_err(|_| Error::Tcc("the support directory contains a NUL byte".to_owned()))?;
+                let dir = sys::c_path(dir).map_err(|why| Error::Tcc(format!("the support directory {why}")))?;
                 (api.set_lib_path)(state_ptr, dir.as_ptr());
             }
             if (api.set_output_type)(state_ptr, TCC_OUTPUT_MEMORY) < 0 {

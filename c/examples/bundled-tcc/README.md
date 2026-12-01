@@ -21,9 +21,9 @@ env -i PATH=/nonexistent /tmp/moved/app --system-only "x * x + 1" 7   # fails, a
 ./dist/app --bundled-only "x * x + 1" 7                               # the bundled libtcc, even with gcc around
 ```
 
-By default the app uses the library's memory first preset, with the bundled libtcc in it. On Linux, the system
-compilers come first and libtcc is the fallback. On macOS and Windows, libtcc comes first. Swap in the fast preset in
-`app.c` if you want the fastest generated code instead.
+By default the app uses the library's memory first preset, with the bundled libtcc in it. libtcc comes first on every
+system, since it is the only compiler that touches no disk, and the system compilers are the fallback. Swap in the fast
+preset in `app.c` if you want the fastest generated code instead.
 
 ## What you ship
 

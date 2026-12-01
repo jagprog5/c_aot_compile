@@ -39,6 +39,8 @@ jobs:
           cc --version
           cc -Wall -Wextra -Werror tests/test.c -I. -ldl -lpthread -o c_aot_test
           ./c_aot_test
+          # a file that includes the header and uses none of it: no unused function warnings
+          printf '#include "c_aot_compile.h"\n' | cc -Wall -Wextra -Werror -I. -xc -c - -o /dev/null
 
       - name: C example (linux, macos)
         if: runner.os != 'Windows'

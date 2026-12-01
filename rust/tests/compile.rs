@@ -585,3 +585,53 @@ fn tcc_as_a_program_works() {
     let compiler = Compiler::resolve(&[Candidate::executable(std::path::PathBuf::from(program))]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(call_f(&compiler.compile(&f_source("3")).unwrap()), 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_this_user_may_not_run_is_not_a_compiler() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid can't fail. (root may run anything with an x bit)
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    // an x bit, but only for others: not this user's to run, as the C header
+    // (access(X_OK)) and a shell decide
+    let path = std::env::temp_dir().join(format!("c_aot_test_not_mine_{}", std::process::id()));
+    std::fs::write(&path, "#!/bin/sh\nexec cc \"$@\"\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o601)).unwrap();
+    let text = Compiler::resolve(&[Candidate::executable(&path)]).unwrap_err().to_string();
+    assert!(text.contains("no such executable file"), "{text}");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A libtcc in a directory whose name isn't UTF-8 (a Unix path needn't be):
+/// its support files are still found there, since its path reaches tcc byte
+/// for byte, not mangled into UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn tcc_support_files_in_a_non_utf8_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(library) = tcc_library() else { return };
+    let source = library.parent().unwrap().to_path_buf();
+    if !source.join("libtcc1.a").is_file() {
+        // an installed tcc: its support files are in its built-in location,
+        // not next to it, so there is nothing to find here
+        return;
+    }
+    // "café", in Latin-1
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    let root = std::env::temp_dir().join(format!("c_aot_test_bytes_{}", std::process::id()));
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in ["libtcc.so", "libtcc1.a", "include"] {
+        std::os::unix::fs::symlink(source.join(entry), dir.join(entry)).unwrap();
+    }
+    let compiler = Compiler::resolve(&[Candidate::tcc_library(dir.join("libtcc.so"))]).unwrap_or_else(|e| panic!("{e}"));
+    let lib = compiler
+        .compile("#include <stddef.h>\nC_AOT_EXPORT int f(void) { return (int)sizeof(size_t); }")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(call_f(&lib) as usize, std::mem::size_of::<usize>());
+    drop(lib);
+    drop(compiler);
+    std::fs::remove_dir_all(&root).unwrap();
+}

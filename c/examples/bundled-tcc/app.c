@@ -3,10 +3,10 @@
 //   ./app "x * x + 1" 7      # prints 50
 //
 // It gives the library the tcc shipped next to it (dist/tcc/), and lets the
-// library's memory first preset decide: on Linux the system compilers first (their
-// source and library are memory files, so nothing touches disk), then the
-// bundled tcc; on macOS and Windows the bundled tcc first (nothing touches
-// disk), then the system compilers.
+// library's memory first preset decide: the bundled tcc first, on every system
+// (libtcc is the only compiler that touches no disk), then the system's libtcc,
+// then the compiler programs ($CC, cc, gcc, clang and tcc, in the order
+// c_aot_memory_first_candidates gives).
 //   --system-only    don't offer the bundled tcc
 //   --bundled-only   use only the bundled tcc
 #include "../../c_aot_compile.h"
@@ -76,8 +76,8 @@ int main(int argc, char** argv) {
     candidates[0] = c_aot_candidate_tcc_library(tcc, NULL, NULL);
     count = 1;
   } else {
-    // the library's own order: $CC, system compilers and the libtcc, whichever
-    // keeps nothing on disk first on this system
+    // the library's own order: the libtccs first (they keep nothing on disk),
+    // then $CC and the system compilers
     count = c_aot_memory_first_candidates(candidates, tcc);
   }
 
@@ -89,7 +89,10 @@ int main(int argc, char** argv) {
   }
   const struct c_aot_compiler* compiler = &resolved.value.compiler;
   if (compiler->type == C_AOT_COMPILER_TCC) {
-    printf("compiling with the bundled tcc, in memory: %s\n", candidates[compiler->candidate].value.tcc_library.library_path_or_name);
+    // the bundled one (the path given to the preset), or the system's
+    const char* library = candidates[compiler->candidate].value.tcc_library.library_path_or_name;
+    bool bundled = tcc && strcmp(library, tcc) == 0;
+    printf("compiling with %s, in memory: %s\n", bundled ? "the bundled tcc" : "the system's libtcc", library);
   } else {
     printf("compiling with a system compiler: %s\n", compiler->value.executable.path);
   }

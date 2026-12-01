@@ -84,8 +84,10 @@
  * could modify a library on disk. a memory file has no path to open by.
  *
  * windows notes: the same design, with these differences.
- * - the base directory is under GetTempPath (TMP / TEMP), and the directories
- *   inherit its permissions (a user's default temp directory is private).
+ * - the base directory is under GetTempPath (TMP / TEMP), and is made
+ *   accessible to this user only, whatever the permissions of TMP / TEMP
+ *   (which may be a shared directory). the private directories in it inherit
+ *   that. see "temporary directories".
  * - the compiler inherits exactly three handles (stdin, stdout, stderr),
  *   listed explicitly, so nothing else leaks into it.
  * - a loaded dll can't be deleted, so a library's private directory is kept
@@ -97,7 +99,12 @@
  *   others need __declspec(dllexport) on what you look up. C_AOT_EXPORT (see
  *   above) is that on windows, and nothing elsewhere: use it and the same
  *   source works everywhere.
- * - paths are handled in the ANSI code page, limited to MAX_PATH.
+ * - paths: the char strings you give (candidate paths and names, compiler
+ *   args) are in the code page of the *A file functions, as for those
+ *   functions. inside, every path is utf-16 and goes to the wide (W)
+ *   functions, at any length (long ones with the \\?\ prefix), so the temp
+ *   directory may have any characters and be any length. the compiler itself
+ *   may still have limits of its own (some won't take a path over MAX_PATH).
  * - use c_aot_compile_symbol instead of dlsym.
  */
 
@@ -376,7 +383,7 @@ struct c_aot_code_library {
   // the private directory holding the library (see "temporary directories"),
   // kept while the library is loaded, since a loaded dll can't be deleted.
   // removed by destroy. malloc'd
-  char* dir;
+  wchar_t* dir;
   // the library file (a HANDLE), held open delete-on-close: if the program
   // exits (or dies) without destroying this, windows usually deletes the dll
   // as it ends (if it unmaps the dll before closing this; that order isn't
@@ -434,7 +441,7 @@ static inline void c_aot_result_init(struct c_aot_compile_result* result) {
 }
 
 #ifdef _WIN32
-static void c_aot_remove_private_dir(const char* dir);
+static void c_aot_remove_private_dir(const wchar_t* dir);
 #endif
 
 // libtcc keeps global state, so everything that uses it holds this lock. (one
@@ -561,6 +568,274 @@ static void c_aot_set_err(struct c_aot_compile_result* result, const char* forma
   result->type = C_AOT_COMPILE_ERR;
   result->value.error_msg = msg;
 }
+
+// paths are never cut to a fixed size here: each is a string made to measure
+// (malloc'd), however long it is. what the system itself can't take fails
+// there, with its own error
+
+// a copy of s. malloc'd, NULL if out of memory
+static char* c_aot_copy(const char* s) {
+  size_t n = strlen(s) + 1;
+  char* copy = malloc(n);
+  if (copy) memcpy(copy, s, n);
+  return copy;
+}
+
+// the end of the strings given to c_aot_cat (a null pointer of the right type:
+// a plain NULL may be an int, which va_arg can't read as a pointer)
+#define C_AOT_END ((const char*)NULL)
+
+// the strings up to C_AOT_END, one after the other. malloc'd, NULL if out of
+// memory
+static char* c_aot_cat(const char* first, ...) {
+  va_list args;
+  size_t size = 1;
+  va_start(args, first);
+  for (const char* part = first; part; part = va_arg(args, const char*)) {
+    size += strlen(part);
+  }
+  va_end(args);
+  char* out = malloc(size);
+  if (!out) {
+    return NULL;
+  }
+  char* end = out;
+  va_start(args, first);
+  for (const char* part = first; part; part = va_arg(args, const char*)) {
+    size_t n = strlen(part);
+    memcpy(end, part, n);
+    end += n;
+  }
+  va_end(args);
+  *end = '\0';
+  return out;
+}
+
+// the first n bytes of s. malloc'd, NULL if out of memory
+static char* c_aot_copy_n(const char* s, size_t n) {
+  char* copy = malloc(n + 1);
+  if (copy) {
+    memcpy(copy, s, n);
+    copy[n] = '\0';
+  }
+  return copy;
+}
+
+#ifdef _WIN32
+// windows paths are utf-16 here, and go to the wide (W) functions, which take
+// a path of any length (see c_aot_win_long). the strings given to this header
+// (candidate paths and names, compiler args) are char strings in the code page
+// of the *A file functions, as before, and are converted at the edge; what
+// the header finds itself (the temp directory, and everything in it) is never
+// converted, so it works whatever characters it has
+
+// the code page of the char strings given to this header: the one the *A
+// file functions use
+static UINT c_aot_win_code_page(void) { return AreFileApisANSI() ? CP_ACP : CP_OEMCP; }
+
+// s, from that code page, as utf-16. malloc'd; NULL if it isn't valid there,
+// or out of memory (GetLastError says which)
+static wchar_t* c_aot_win_widen(const char* s) {
+  UINT code_page = c_aot_win_code_page();
+  int n = MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, s, -1, NULL, 0); // with the NUL
+  if (n <= 0) {
+    return NULL;
+  }
+  wchar_t* wide = malloc((size_t)n * sizeof(wchar_t));
+  if (!wide) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+  }
+  if (MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, s, -1, wide, n) != n) {
+    DWORD error = GetLastError();
+    free(wide);
+    SetLastError(error);
+    return NULL;
+  }
+  return wide;
+}
+
+// s in that code page. exact: NULL if a character has no exact equivalent
+// there (for a path that is used again, which must not change); not exact,
+// such characters become '?' (for messages). malloc'd; NULL if out of memory
+static char* c_aot_win_narrow(const wchar_t* s, bool exact) {
+  UINT code_page = c_aot_win_code_page();
+  UINT actual = code_page == CP_ACP ? GetACP() : GetOEMCP();
+  DWORD flags = 0;
+  BOOL used_default = FALSE;
+  BOOL* check = NULL; // utf-8 takes no default character, and needs none
+  if (exact) {
+    if (actual == CP_UTF8) {
+      flags = WC_ERR_INVALID_CHARS; // everything but a lone surrogate
+    } else {
+      flags = WC_NO_BEST_FIT_CHARS; // no look-alike stand-ins either
+      check = &used_default;
+    }
+  }
+  int n = WideCharToMultiByte(code_page, flags, s, -1, NULL, 0, NULL, check); // with the NUL
+  if (n <= 0 || used_default) {
+    return NULL;
+  }
+  char* out = malloc((size_t)n);
+  if (out && WideCharToMultiByte(code_page, flags, s, -1, out, n, NULL, check) != n) {
+    free(out);
+    out = NULL;
+  }
+  return out;
+}
+
+#define C_AOT_WIDE2(s) L##s
+#define C_AOT_WIDE(s) C_AOT_WIDE2(s) // a string literal, as a wide one
+#define C_AOT_WEND ((const wchar_t*)NULL) // the end of the strings given to c_aot_win_cat
+
+// the strings up to C_AOT_WEND, one after the other. malloc'd; NULL if out of
+// memory (and GetLastError says so)
+static wchar_t* c_aot_win_cat(const wchar_t* first, ...) {
+  va_list args;
+  size_t size = 1;
+  va_start(args, first);
+  for (const wchar_t* part = first; part; part = va_arg(args, const wchar_t*)) {
+    size += wcslen(part);
+  }
+  va_end(args);
+  wchar_t* out = malloc(size * sizeof(wchar_t));
+  if (!out) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+  }
+  wchar_t* end = out;
+  va_start(args, first);
+  for (const wchar_t* part = first; part; part = va_arg(args, const wchar_t*)) {
+    size_t n = wcslen(part);
+    memcpy(end, part, n * sizeof(wchar_t));
+    end += n;
+  }
+  va_end(args);
+  *end = L'\0';
+  return out;
+}
+
+// path made absolute and normalized (GetFullPathNameW: the current directory
+// put in front of a relative one, / made \, . and .. resolved). malloc'd;
+// NULL on failure (GetLastError says why)
+static wchar_t* c_aot_win_full_path(const wchar_t* path) {
+  DWORD size = MAX_PATH;
+  // call, and if it says it needs more room, make it and call again (more
+  // than twice only if the current directory changes meanwhile)
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    wchar_t* buf = malloc((size_t)size * sizeof(wchar_t));
+    if (!buf) {
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return NULL;
+    }
+    DWORD n = GetFullPathNameW(path, size, buf, NULL);
+    if (n > 0 && n < size) {
+      return buf;
+    }
+    DWORD error = GetLastError();
+    free(buf);
+    if (n == 0) {
+      SetLastError(error);
+      return NULL;
+    }
+    size = n; // the room it needs, with the NUL
+  }
+  SetLastError(ERROR_INSUFFICIENT_BUFFER);
+  return NULL;
+}
+
+// is path absolute: a drive's ("C:\...") or a share's ("\\server\share\...")?
+static bool c_aot_win_is_absolute(const wchar_t* path) {
+  return (path[0] && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) || (path[0] == L'\\' && path[1] == L'\\');
+}
+
+// the form of path to hand this header's own calls of the file functions
+// (never the compiler): an absolute path long enough to hit their old limit
+// (MAX_PATH, or MAX_PATH - 12 for CreateDirectoryW) gets the \\?\ prefix
+// (\\?\C:\..., \\?\UNC\server\share\...), with which they take any length,
+// on every windows (it needs no opt-in). path must then be normalized, as
+// c_aot_win_full_path makes it, since windows takes a prefixed path as it is.
+// a shorter path, a relative one, or one prefixed already: as it is, as
+// before. malloc'd; NULL if out of memory (and GetLastError says so)
+static wchar_t* c_aot_win_long(const wchar_t* path) {
+  // (a / in it: not normalized, which the prefix would need)
+  if (wcslen(path) < MAX_PATH - 12 || !c_aot_win_is_absolute(path) || wcschr(path, L'/') || wcsncmp(path, L"\\\\?\\", 4) == 0 ||
+      wcsncmp(path, L"\\\\.\\", 4) == 0) {
+    return c_aot_win_cat(path, C_AOT_WEND);
+  }
+  if (path[0] == L'\\') {
+    return c_aot_win_cat(L"\\\\?\\UNC", path + 1, C_AOT_WEND); // \\server\share -> \\?\UNC\server\share
+  }
+  return c_aot_win_cat(L"\\\\?\\", path, C_AOT_WEND);
+}
+
+// the file functions this header calls itself, through c_aot_win_long, so
+// that any length works. each fails (with GetLastError set) as the function
+// does, or if out of memory
+static BOOL c_aot_win_create_dir(const wchar_t* path, SECURITY_ATTRIBUTES* attributes) {
+  wchar_t* long_path = c_aot_win_long(path);
+  if (!long_path) return FALSE;
+  BOOL ok = CreateDirectoryW(long_path, attributes);
+  DWORD error = GetLastError();
+  free(long_path);
+  SetLastError(error);
+  return ok;
+}
+static BOOL c_aot_win_remove_dir(const wchar_t* path) {
+  wchar_t* long_path = c_aot_win_long(path);
+  if (!long_path) return FALSE;
+  BOOL ok = RemoveDirectoryW(long_path);
+  DWORD error = GetLastError();
+  free(long_path);
+  SetLastError(error);
+  return ok;
+}
+static BOOL c_aot_win_delete_file(const wchar_t* path) {
+  wchar_t* long_path = c_aot_win_long(path);
+  if (!long_path) return FALSE;
+  BOOL ok = DeleteFileW(long_path);
+  DWORD error = GetLastError();
+  free(long_path);
+  SetLastError(error);
+  return ok;
+}
+static BOOL c_aot_win_attributes(const wchar_t* path, WIN32_FILE_ATTRIBUTE_DATA* info) {
+  wchar_t* long_path = c_aot_win_long(path);
+  if (!long_path) return FALSE;
+  BOOL ok = GetFileAttributesExW(long_path, GetFileExInfoStandard, info);
+  DWORD error = GetLastError();
+  free(long_path);
+  SetLastError(error);
+  return ok;
+}
+static HANDLE c_aot_win_create_file(const wchar_t* path, DWORD access, DWORD share, SECURITY_ATTRIBUTES* attributes, DWORD disposition, DWORD flags) {
+  wchar_t* long_path = c_aot_win_long(path);
+  if (!long_path) return INVALID_HANDLE_VALUE;
+  HANDLE file = CreateFileW(long_path, access, share, attributes, disposition, flags, NULL);
+  DWORD error = GetLastError();
+  free(long_path);
+  SetLastError(error);
+  return file;
+}
+static HANDLE c_aot_win_find_first(const wchar_t* pattern, WIN32_FIND_DATAW* entry) {
+  wchar_t* long_pattern = c_aot_win_long(pattern);
+  if (!long_pattern) return INVALID_HANDLE_VALUE;
+  HANDLE find = FindFirstFileW(long_pattern, entry);
+  DWORD error = GetLastError();
+  free(long_pattern);
+  SetLastError(error);
+  return find;
+}
+static HMODULE c_aot_win_load_library(const wchar_t* path) {
+  wchar_t* long_path = c_aot_win_long(path);
+  if (!long_path) return NULL;
+  HMODULE module = LoadLibraryW(long_path);
+  DWORD error = GetLastError();
+  free(long_path);
+  SetLastError(error);
+  return module;
+}
+#endif
 
 enum { C_AOT_STDERR_CAPACITY = 1024 };
 
@@ -796,26 +1071,25 @@ static bool c_aot_sweep_first(void) {
 
 #ifdef _WIN32
 
-enum { C_AOT_PATH_MAX = 1024 };
-
 // removes everything in dir except the entry named keep (if not NULL), not
 // following links. depth bounds the recursion. errors are ignored: best effort
-static void c_aot_empty_dir(const char* dir, const char* keep, int depth) {
-  char pattern[C_AOT_PATH_MAX + 4];
-  if (snprintf(pattern, sizeof(pattern), "%s\\*", dir) >= (int)sizeof(pattern)) {
+static void c_aot_empty_dir(const wchar_t* dir, const wchar_t* keep, int depth) {
+  wchar_t* pattern = c_aot_win_cat(dir, L"\\*", C_AOT_WEND);
+  if (!pattern) {
     return;
   }
-  WIN32_FIND_DATAA entry;
-  HANDLE find = FindFirstFileA(pattern, &entry);
+  WIN32_FIND_DATAW entry;
+  HANDLE find = c_aot_win_find_first(pattern, &entry);
+  free(pattern);
   if (find == INVALID_HANDLE_VALUE) {
     return;
   }
   do {
-    if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0 || (keep && _stricmp(entry.cFileName, keep) == 0)) {
+    if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0 || (keep && _wcsicmp(entry.cFileName, keep) == 0)) {
       continue;
     }
-    char path[C_AOT_PATH_MAX + MAX_PATH + 2];
-    if (snprintf(path, sizeof(path), "%s\\%s", dir, entry.cFileName) >= (int)sizeof(path)) {
+    wchar_t* path = c_aot_win_cat(dir, L"\\", entry.cFileName, C_AOT_WEND);
+    if (!path) {
       continue;
     }
     bool is_dir = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -824,20 +1098,21 @@ static void c_aot_empty_dir(const char* dir, const char* keep, int depth) {
       c_aot_empty_dir(path, NULL, depth - 1);
     }
     if (is_dir) {
-      RemoveDirectoryA(path); // a link: removes the link, not its target
+      c_aot_win_remove_dir(path); // a link: removes the link, not its target
     } else {
-      DeleteFileA(path);
+      c_aot_win_delete_file(path);
     }
-  } while (FindNextFileA(find, &entry));
+    free(path);
+  } while (FindNextFileW(find, &entry));
   FindClose(find);
 }
 
 // removes the private directory dir, with everything in it. a loaded dll in
 // it can't be deleted, so then the directory stays (see "temporary
 // directories")
-static void c_aot_remove_private_dir(const char* dir) {
+static void c_aot_remove_private_dir(const wchar_t* dir) {
   c_aot_empty_dir(dir, NULL, 16);
-  RemoveDirectoryA(dir);
+  c_aot_win_remove_dir(dir);
 }
 
 // a FILETIME in seconds (since 1601)
@@ -847,9 +1122,9 @@ static int64_t c_aot_filetime_seconds(FILETIME time) {
 }
 
 // when the directory dir was last written, in seconds (since 1601)
-static bool c_aot_dir_time(const char* dir, int64_t* seconds) {
+static bool c_aot_dir_time(const wchar_t* dir, int64_t* seconds) {
   WIN32_FILE_ATTRIBUTE_DATA info;
-  if (!GetFileAttributesExA(dir, GetFileExInfoStandard, &info)) {
+  if (!c_aot_win_attributes(dir, &info)) {
     return false;
   }
   *seconds = c_aot_filetime_seconds(info.ftLastWriteTime);
@@ -931,60 +1206,107 @@ static bool c_aot_win_same_acl(PACL a, PACL b) {
 // access list), for the tests: once it is, compiles leave it be
 static volatile LONG c_aot_win_made_private = 0;
 
-// the base directory, %TEMP%\<C_AOT_TEMP_NAME>-<the user's sid> (made if
-// missing), into base. known and accepted: the name is long (about 80
-// characters), and paths here are limited to MAX_PATH, so a very long %TEMP%
-// (over about 130 characters) can make compiles fail for want of room. like
-// unix's <uid>, the sid gives each user one of their own, even if TMP / TEMP is
-// a shared directory. it is made private: only this user has access, and that
-// is inherited by everything in it. false (result set) if it can't be made,
-// isn't a directory (a link isn't), or someone else owns it
-static bool c_aot_base_dir(char* base, size_t size, struct c_aot_compile_result* result) {
-  char c_aot_errbuf[C_AOT_ERRBUF_SIZE];
-  char temp[C_AOT_PATH_MAX]; // ends with a backslash
-  // ansi, like every path here (see the windows notes at the top): a temp path
-  // outside the ansi code page fails here, though rust's GetTempPathW would
-  // work. known and accepted
-  DWORD n = GetTempPathA((DWORD)sizeof(temp), temp);
-  if (n == 0 || n >= sizeof(temp)) {
-    c_aot_set_err(result, "getting temp path: %s\n", C_AOT_ERRNO);
-    return false;
+// the system's temp directory, found as rust's std::env::temp_dir() finds
+// it, so that the rust crate finds the same base directory: GetTempPath2W
+// where windows has it (it gives processes running as SYSTEM a directory of
+// their own), else GetTempPathW. made absolute and normalized (see
+// c_aot_win_long). malloc'd; NULL on failure (GetLastError says why)
+static wchar_t* c_aot_win_temp_dir(void) {
+  typedef DWORD(WINAPI * get_temp_path_fn)(DWORD, LPWSTR);
+  get_temp_path_fn get_temp_path = GetTempPathW;
+  HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+  FARPROC newer = kernel32 ? GetProcAddress(kernel32, "GetTempPath2W") : NULL;
+  if (newer) {
+    memcpy(&get_temp_path, &newer, sizeof(get_temp_path)); // FARPROC -> its real type
   }
-  TOKEN_USER* user = c_aot_win_token_info(TokenUser);
-  TOKEN_OWNER* default_owner = c_aot_win_token_info(TokenOwner);
-  char* sid = NULL;
+  DWORD size = MAX_PATH + 1;
+  // call, and if it says it needs more room, make it and call again
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    wchar_t* buf = malloc((size_t)size * sizeof(wchar_t));
+    if (!buf) {
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return NULL;
+    }
+    DWORD n = get_temp_path(size, buf);
+    if (n > 0 && n < size) {
+      wchar_t* full = c_aot_win_full_path(buf);
+      DWORD error = GetLastError();
+      free(buf);
+      SetLastError(error);
+      return full;
+    }
+    DWORD error = GetLastError();
+    free(buf);
+    if (n == 0) {
+      SetLastError(error);
+      return NULL;
+    }
+    size = n; // the room it needs, with the NUL
+  }
+  SetLastError(ERROR_INSUFFICIENT_BUFFER);
+  return NULL;
+}
+
+// the base directory, %TEMP%\<C_AOT_TEMP_NAME>-<the user's sid> (made if
+// missing), into *base_out (malloc'd). like unix's <uid>, the sid gives each
+// user one of their own, even if TMP / TEMP is a shared directory. it is made
+// private: only this user has access, and that is inherited by everything in
+// it. false (result set) if it can't be made, isn't a directory (a link
+// isn't), or someone else owns it
+static bool c_aot_base_dir(wchar_t** base_out, struct c_aot_compile_result* result) {
+  char c_aot_errbuf[C_AOT_ERRBUF_SIZE];
+  *base_out = NULL;
+  TOKEN_USER* user = NULL;
+  TOKEN_OWNER* default_owner = NULL;
+  wchar_t* temp = NULL;
+  wchar_t* sid = NULL; // LocalAlloc'd
+  wchar_t* base = NULL;
+  char* shown = NULL; // base, for messages
+  wchar_t* sddl = NULL;
   PSECURITY_DESCRIPTOR private_sd = NULL;
   PSECURITY_DESCRIPTOR existing_sd = NULL;
   HANDLE dir = INVALID_HANDLE_VALUE;
   bool ok = false;
-  if (!user || !ConvertSidToStringSidA(user->User.Sid, &sid)) {
+  temp = c_aot_win_temp_dir();
+  if (!temp) {
+    c_aot_set_err(result, "getting temp path: %s\n", C_AOT_ERRNO);
+    goto end;
+  }
+  user = c_aot_win_token_info(TokenUser);
+  default_owner = c_aot_win_token_info(TokenOwner);
+  if (!user || !ConvertSidToStringSidW(user->User.Sid, &sid)) {
     c_aot_set_err(result, "getting this user's sid: %s\n", C_AOT_ERRNO);
     goto end;
   }
-  if (snprintf(base, size, "%s" C_AOT_TEMP_NAME "-%s", temp, sid) >= (int)size) {
-    c_aot_set_err(result, "temp directory path too long (%s)\n", temp);
+  {
+    size_t temp_len = wcslen(temp);
+    const wchar_t* sep = temp_len > 0 && temp[temp_len - 1] == L'\\' ? L"" : L"\\";
+    base = c_aot_win_cat(temp, sep, C_AOT_WIDE(C_AOT_TEMP_NAME) L"-", sid, C_AOT_WEND);
+    // only this user, not inherited from TMP (P), and passed on to what's in it (OICI)
+    sddl = c_aot_win_cat(L"D:P(A;OICI;FA;;;", sid, L")", C_AOT_WEND);
+    shown = base ? c_aot_win_narrow(base, false) : NULL;
+    if (!base || !sddl || !shown) {
+      c_aot_set_err(result, "out of memory\n");
+      goto end;
+    }
+  }
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &private_sd, NULL)) {
+    c_aot_set_err(result, "making a private security descriptor: %s\n", C_AOT_ERRNO);
     goto end;
   }
   {
-    // only this user, not inherited from TMP (P), and passed on to what's in it (OICI)
-    char sddl[256];
-    if (snprintf(sddl, sizeof(sddl), "D:P(A;OICI;FA;;;%s)", sid) >= (int)sizeof(sddl) ||
-        !ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &private_sd, NULL)) {
-      c_aot_set_err(result, "making a private security descriptor: %s\n", C_AOT_ERRNO);
-      goto end;
-    }
     SECURITY_ATTRIBUTES attributes;
     attributes.nLength = sizeof(attributes);
     attributes.lpSecurityDescriptor = private_sd;
     attributes.bInheritHandle = FALSE;
-    if (!CreateDirectoryA(base, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
-      c_aot_set_err(result, "creating directory \"%s\": %s\n", base, C_AOT_ERRNO);
+    if (!c_aot_win_create_dir(base, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
+      c_aot_set_err(result, "creating directory \"%s\": %s\n", shown, C_AOT_ERRNO);
       goto end;
     }
   }
   // what is there now: a real directory (not a link), with a trusted owner
-  dir = CreateFileA(base, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  dir = c_aot_win_create_file(base, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
   BY_HANDLE_FILE_INFORMATION info;
   PSID owner = NULL;
   PACL existing_dacl = NULL;
@@ -993,7 +1315,7 @@ static bool c_aot_base_dir(char* base, size_t size, struct c_aot_compile_result*
       GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &existing_dacl, NULL,
                       &existing_sd) != ERROR_SUCCESS ||
       !c_aot_win_owner_ok(owner, user, default_owner)) {
-    c_aot_set_err(result, "\"%s\" must be a directory (not a file or a link) owned by this user\n", base);
+    c_aot_set_err(result, "\"%s\" must be a directory (not a file or a link) owned by this user\n", shown);
     goto end;
   }
   {
@@ -1018,105 +1340,132 @@ static bool c_aot_base_dir(char* base, size_t size, struct c_aot_compile_result*
     }
     if (rc != ERROR_SUCCESS) {
       SetLastError(rc); // SetSecurityInfo returns its error, for C_AOT_ERRNO
-      c_aot_set_err(result, "making \"%s\" private: %s\n", base, C_AOT_ERRNO);
+      c_aot_set_err(result, "making \"%s\" private: %s\n", shown, C_AOT_ERRNO);
       goto end;
     }
   }
   ok = true;
+  *base_out = base;
+  base = NULL;
 end:
   if (dir != INVALID_HANDLE_VALUE) CloseHandle(dir);
   if (existing_sd) LocalFree(existing_sd);
   if (private_sd) LocalFree(private_sd);
   if (sid) LocalFree(sid);
+  free(sddl);
+  free(shown);
+  free(base);
+  free(temp);
   free(user);
   free(default_owner);
   return ok;
 }
 
-// makes a fresh private directory in base (its path into dir). false (result
-// set) if it can't
-static bool c_aot_private_dir(const char* base, char* dir, size_t size, struct c_aot_compile_result* result) {
+// makes a fresh private directory in base (its path into *dir_out,
+// malloc'd). false (result set) if it can't
+static bool c_aot_private_dir(const wchar_t* base, wchar_t** dir_out, struct c_aot_compile_result* result) {
   char c_aot_errbuf[C_AOT_ERRBUF_SIZE];
   static volatile LONG counter = 0;
-  for (int attempt = 0; attempt < 100; ++attempt) {
+  *dir_out = NULL;
+  DWORD error = ERROR_ALREADY_EXISTS;
+  for (int attempt = 0; attempt < 100 && error == ERROR_ALREADY_EXISTS; ++attempt) {
     LARGE_INTEGER ticks;
     QueryPerformanceCounter(&ticks);
     unsigned long unique = (unsigned long)InterlockedIncrement(&counter);
-    if (snprintf(dir, size, "%s\\%lx.%lx.%llx", base, (unsigned long)GetCurrentProcessId(), unique, (unsigned long long)ticks.QuadPart) >= (int)size) {
-      c_aot_set_err(result, "temp directory path too long (%s)\n", base);
+    // at most 8 + 1 + 8 + 1 + 16 hex digits and dots
+    char name[48];
+    snprintf(name, sizeof(name), "%lx.%lx.%llx", (unsigned long)GetCurrentProcessId(), unique, (unsigned long long)ticks.QuadPart);
+    wchar_t wide_name[sizeof(name)];
+    size_t i = 0;
+    for (; name[i]; ++i) wide_name[i] = (wchar_t)name[i]; // ascii
+    wide_name[i] = L'\0';
+    wchar_t* dir = c_aot_win_cat(base, L"\\", wide_name, C_AOT_WEND);
+    if (!dir) {
+      c_aot_set_err(result, "out of memory\n");
       return false;
     }
-    if (CreateDirectoryA(dir, NULL)) {
+    if (c_aot_win_create_dir(dir, NULL)) {
+      *dir_out = dir;
       return true;
     }
-    if (GetLastError() != ERROR_ALREADY_EXISTS) {
-      c_aot_set_err(result, "creating temp directory in \"%s\": %s\n", base, C_AOT_ERRNO);
-      return false;
-    }
+    error = GetLastError();
+    free(dir);
   }
-  c_aot_set_err(result, "creating temp directory in \"%s\": names kept colliding\n", base);
+  char* shown = c_aot_win_narrow(base, false);
+  if (error == ERROR_ALREADY_EXISTS) {
+    c_aot_set_err(result, "creating temp directory in \"%s\": names kept colliding\n", shown ? shown : "?");
+  } else {
+    SetLastError(error);
+    c_aot_set_err(result, "creating temp directory in \"%s\": %s\n", shown ? shown : "?", C_AOT_ERRNO);
+  }
+  free(shown);
   return false;
 }
 
 // the sweep (see above): removes the private directories in base older than
 // the leftover age. reference: the timestamp of the private directory just
 // made. errors are ignored: whatever is left is for a later sweep
-static void c_aot_sweep(const char* base, int64_t reference) {
-  char pattern[C_AOT_PATH_MAX + 4];
-  if (snprintf(pattern, sizeof(pattern), "%s\\*", base) >= (int)sizeof(pattern)) {
+static void c_aot_sweep(const wchar_t* base, int64_t reference) {
+  wchar_t* pattern = c_aot_win_cat(base, L"\\*", C_AOT_WEND);
+  if (!pattern) {
     return;
   }
-  WIN32_FIND_DATAA entry;
-  HANDLE find = FindFirstFileA(pattern, &entry);
+  WIN32_FIND_DATAW entry;
+  HANDLE find = c_aot_win_find_first(pattern, &entry);
+  free(pattern);
   if (find == INVALID_HANDLE_VALUE) {
     return;
   }
   do {
     bool is_dir = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     bool is_link = (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    if (!is_dir || is_link || strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0 ||
+    if (!is_dir || is_link || wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0 ||
         !c_aot_leftover(c_aot_filetime_seconds(entry.ftLastWriteTime), reference)) {
       continue;
     }
-    char path[C_AOT_PATH_MAX + MAX_PATH + 2];
-    if (snprintf(path, sizeof(path), "%s\\%s", base, entry.cFileName) >= (int)sizeof(path)) {
-      continue;
+    wchar_t* path = c_aot_win_cat(base, L"\\", entry.cFileName, C_AOT_WEND);
+    if (path) {
+      // a live one holds only its loaded dll, which can't be deleted: then
+      // this fails, and leaves it be
+      c_aot_remove_private_dir(path);
+      free(path);
     }
-    // a live one holds only its loaded dll, which can't be deleted: then this
-    // fails, and leaves it be
-    c_aot_remove_private_dir(path);
-  } while (FindNextFileA(find, &entry));
+  } while (FindNextFileW(find, &entry));
   FindClose(find);
 }
 
 #else // !_WIN32
 
-// the directory the base directory goes in (into buf, which it returns, or
-// a constant string): the system's temp directory, found as rust's
+// the directory the base directory goes in (malloc'd; NULL if out of
+// memory): the system's temp directory, found as rust's
 // std::env::temp_dir() does, so that the rust crate finds the same one:
 // TMPDIR if set (and not empty, unlike std); else, on apple systems, the
 // per-user temp directory (confstr _CS_DARWIN_USER_TEMP_DIR); else
 // /data/local/tmp on android, /tmp elsewhere. known and accepted: where that
 // isn't writable (a container with a read-only root file system), compiling
 // fails until TMPDIR names a directory that is
-static const char* c_aot_temp_root(char* buf, size_t size) {
+static char* c_aot_temp_root(void) {
   const char* root = c_aot_getenv("TMPDIR");
   if (root && root[0]) {
-    return root;
+    return c_aot_copy(root);
   }
 #if defined(__APPLE__)
-  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, size);
-  if (n > 0 && n <= size) {
-    return buf;
+  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, NULL, 0); // the room it needs, with the NUL
+  if (n > 0) {
+    char* buf = malloc(n);
+    if (!buf) {
+      return NULL;
+    }
+    if (confstr(_CS_DARWIN_USER_TEMP_DIR, buf, n) == n) {
+      return buf;
+    }
+    free(buf);
   }
-#else
-  (void)buf;
-  (void)size;
 #endif
 #if defined(__ANDROID__)
-  return "/data/local/tmp";
+  return c_aot_copy("/data/local/tmp");
 #else
-  return "/tmp";
+  return c_aot_copy("/tmp");
 #endif
 }
 
@@ -1132,21 +1481,26 @@ static bool c_aot_dir_time(const char* dir, int64_t* seconds) {
 }
 
 // the base directory, <root>/<C_AOT_TEMP_NAME>-<uid> (made if missing), into
-// base. false (result set) if it can't be made, or isn't a real directory
+// *base_out (malloc'd). false (result set) if it can't be made, or isn't a real directory
 // owned by this user and private to it. known and accepted: a TMPDIR on a
 // file system that keeps no unix owners or modes (vfat, exfat, wsl's
 // /mnt/c, some smb mounts) always fails this, so it isn't supported. nor is a
 // TMPDIR others can rename in (world-writable without the sticky bit, which
 // /tmp always has): the private directory is then made in the checked base
 // directory by its path, which someone else could swap for a link meanwhile
-static bool c_aot_base_dir(const char* root, char* base, size_t size, struct c_aot_compile_result* result) {
-  const char* sep = root[strlen(root) - 1] == '/' ? "" : "/";
-  if (snprintf(base, size, "%s%s" C_AOT_TEMP_NAME "-%lu", root, sep, (unsigned long)geteuid()) >= (int)size) {
-    c_aot_set_err(result, "temp directory path too long (%s)\n", root);
+static bool c_aot_base_dir(const char* root, char** base_out, struct c_aot_compile_result* result) {
+  *base_out = NULL;
+  const char* sep = root[0] && root[strlen(root) - 1] == '/' ? "" : "/";
+  char uid[24]; // the digits of an unsigned long: at most 20
+  snprintf(uid, sizeof(uid), "%lu", (unsigned long)geteuid());
+  char* base = c_aot_cat(root, sep, C_AOT_TEMP_NAME "-", uid, C_AOT_END);
+  if (!base) {
+    c_aot_set_err(result, "out of memory\n");
     return false;
   }
   if (mkdir(base, 0700) == -1 && errno != EEXIST) {
     c_aot_set_err(result, "creating directory \"%s\": %s\n", base, C_AOT_ERRNO);
+    free(base);
     return false;
   }
   int fd = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -1155,22 +1509,28 @@ static bool c_aot_base_dir(const char* root, char* base, size_t size, struct c_a
   if (fd != -1) close(fd);
   if (!ok) {
     c_aot_set_err(result, "\"%s\" must be a directory (not a link) owned by this user and private to it (mode 0700)\n", base);
+    free(base);
     return false;
   }
+  *base_out = base;
   return true;
 }
 
-// makes a fresh private directory in base (its path into dir). false (result
-// set) if it can't
-static bool c_aot_private_dir(const char* base, char* dir, size_t size, struct c_aot_compile_result* result) {
-  if (snprintf(dir, size, "%s/XXXXXX", base) >= (int)size) {
-    c_aot_set_err(result, "temp directory path too long (%s)\n", base);
+// makes a fresh private directory in base (its path into *dir_out,
+// malloc'd). false (result set) if it can't
+static bool c_aot_private_dir(const char* base, char** dir_out, struct c_aot_compile_result* result) {
+  *dir_out = NULL;
+  char* dir = c_aot_cat(base, "/XXXXXX", C_AOT_END);
+  if (!dir) {
+    c_aot_set_err(result, "out of memory\n");
     return false;
   }
   if (!mkdtemp(dir)) { // creates it 0700
     c_aot_set_err(result, "creating temp directory in \"%s\": %s\n", base, C_AOT_ERRNO);
+    free(dir);
     return false;
   }
+  *dir_out = dir;
   return true;
 }
 
@@ -1242,36 +1602,28 @@ static int c_aot_win_env_compare(const void* a, const void* b) {
 }
 
 // a copy of the environment block with TMP, TEMP and TMPDIR all set to dir,
-// for CreateProcess with CREATE_UNICODE_ENVIRONMENT: the compiler's temporary
+// for CreateProcessW with CREATE_UNICODE_ENVIRONMENT: the compiler's temporary
 // files then go there (gcc's driver reads TMPDIR first, then TMP, then TEMP;
 // others GetTempPath, which reads TMP, then TEMP). in utf-16, as windows keeps
-// it, so that no variable is changed by a trip through the ansi code page,
-// and sorted by name, as windows documents. malloc'd, NULL if out of memory
-// (or dir can't be converted)
-static wchar_t* c_aot_win_environ_with_tmp(const char* dir) {
+// it, so that no variable is changed by a trip through a code page, and
+// sorted by name, as windows documents. malloc'd; NULL on failure
+// (GetLastError says why: out of memory, or no environment to copy)
+static wchar_t* c_aot_win_environ_with_tmp(const wchar_t* dir) {
   static const wchar_t* const names[] = {L"TMP", L"TEMP", L"TMPDIR"};
   enum { num_names = sizeof(names) / sizeof(names[0]) };
-  // dir comes from the *A file functions, which use the oem code page if the
-  // program switched them with SetFileApisToOEM
-  UINT code_page = AreFileApisANSI() ? CP_ACP : CP_OEMCP;
-  int dir_len = MultiByteToWideChar(code_page, 0, dir, -1, NULL, 0); // with the NUL
-  if (dir_len <= 0) {
-    return NULL;
-  }
+  size_t dir_len = wcslen(dir) + 1; // with the NUL
   wchar_t* env = GetEnvironmentStringsW();
   if (!env) {
     return NULL; // not a block with only the three: the compiler needs PATH and the rest
   }
   size_t count = num_names; // entries in the result
   size_t size = 1;          // wchar_ts in the result, with the final NUL
-  if (env) {
-    for (const wchar_t* entry = env; *entry; entry += wcslen(entry) + 1) {
-      ++count;
-      size += wcslen(entry) + 1;
-    }
+  for (const wchar_t* entry = env; *entry; entry += wcslen(entry) + 1) {
+    ++count;
+    size += wcslen(entry) + 1;
   }
   for (int i = 0; i < num_names; ++i) {
-    size += wcslen(names[i]) + 1 + (size_t)dir_len;
+    size += wcslen(names[i]) + 1 + dir_len;
   }
   // the list of entries, and after it the new entries, in one allocation
   wchar_t** list = malloc(count * sizeof(*list) + size * sizeof(wchar_t));
@@ -1285,18 +1637,16 @@ static wchar_t* c_aot_win_environ_with_tmp(const char* dir) {
       memcpy(added, names[i], len * sizeof(wchar_t));
       added += len;
       *added++ = L'=';
-      MultiByteToWideChar(code_page, 0, dir, -1, added, dir_len); // with its NUL
+      memcpy(added, dir, dir_len * sizeof(wchar_t)); // with its NUL
       added += dir_len;
     }
-    if (env) {
-      for (wchar_t* entry = env; *entry; entry += wcslen(entry) + 1) {
-        bool replaced = false;
-        for (int i = 0; i < num_names; ++i) {
-          replaced = replaced || c_aot_win_env_is(entry, names[i]);
-        }
-        if (!replaced) {
-          list[n++] = entry;
-        }
+    for (wchar_t* entry = env; *entry; entry += wcslen(entry) + 1) {
+      bool replaced = false;
+      for (int i = 0; i < num_names; ++i) {
+        replaced = replaced || c_aot_win_env_is(entry, names[i]);
+      }
+      if (!replaced) {
+        list[n++] = entry;
       }
     }
     qsort(list, n, sizeof(*list), c_aot_win_env_compare);
@@ -1313,41 +1663,45 @@ static wchar_t* c_aot_win_environ_with_tmp(const char* dir) {
     }
     free(list);
   }
-  if (env) FreeEnvironmentStringsW(env);
+  FreeEnvironmentStringsW(env);
+  if (!block) {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+  }
   return block;
 }
 
 // appends arg to out, quoted so that CommandLineToArgvW / the msvc crt parse
-// it back to exactly arg. out needs 2 * strlen(arg) + 3 bytes. returns the end
-static char* c_aot_win_append_arg(char* out, const char* arg) {
-  bool plain = arg[0] != '\0' && strpbrk(arg, " \t\n\v\"") == NULL;
+// it back to exactly arg. out needs room for 2 * wcslen(arg) + 3 wchar_ts.
+// returns the end
+static wchar_t* c_aot_win_append_arg(wchar_t* out, const wchar_t* arg) {
+  bool plain = arg[0] != L'\0' && wcspbrk(arg, L" \t\n\v\"") == NULL;
   if (plain) {
-    size_t len = strlen(arg);
-    memcpy(out, arg, len);
+    size_t len = wcslen(arg);
+    memcpy(out, arg, len * sizeof(wchar_t));
     return out + len;
   }
-  *out++ = '"';
+  *out++ = L'"';
   while (true) {
     size_t backslashes = 0;
-    while (*arg == '\\') {
+    while (*arg == L'\\') {
       ++arg;
       ++backslashes;
     }
-    if (*arg == '\0') {
+    if (*arg == L'\0') {
       // the closing quote follows: double the backslashes before it
-      for (size_t i = 0; i < backslashes * 2; ++i) *out++ = '\\';
+      for (size_t i = 0; i < backslashes * 2; ++i) *out++ = L'\\';
       break;
-    } else if (*arg == '"') {
+    } else if (*arg == L'"') {
       // double them, and escape the quote
-      for (size_t i = 0; i < backslashes * 2 + 1; ++i) *out++ = '\\';
-      *out++ = '"';
+      for (size_t i = 0; i < backslashes * 2 + 1; ++i) *out++ = L'\\';
+      *out++ = L'"';
     } else {
-      for (size_t i = 0; i < backslashes; ++i) *out++ = '\\';
+      for (size_t i = 0; i < backslashes; ++i) *out++ = L'\\';
       *out++ = *arg;
     }
     ++arg;
   }
-  *out++ = '"';
+  *out++ = L'"';
   return out;
 }
 
@@ -1372,18 +1726,24 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   bool started = false; // process.hProcess is valid and unwaited
   LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
   bool attrs_init = false;
-  char* command_line = NULL;
+  // all malloc'd, or NULL
+  wchar_t* command_line = NULL;
   wchar_t* env_block = NULL; // the compiler's environment: ours, with TMP / TEMP / TMPDIR set
-  char base[C_AOT_PATH_MAX];    // the per-user base directory, see "temporary directories"
-  char tmp_dir[C_AOT_PATH_MAX]; // the private directory, also the compiler's TMP
-  bool tmp_dir_made = false;    // while this function owns tmp_dir
-  char src_path[C_AOT_PATH_MAX + 16];
-  char lib_path[C_AOT_PATH_MAX + 16];
+  wchar_t* base = NULL;      // the per-user base directory, see "temporary directories"
+  wchar_t* tmp_dir = NULL;   // the private directory, also the compiler's TMP
+  bool tmp_dir_made = false; // while this function owns tmp_dir (the directory, on disk)
+  wchar_t* src_path = NULL;
+  wchar_t* lib_path = NULL;
+  wchar_t** wide_args = NULL; // the compiler and its args, as utf-16
+  size_t num_extra = 0;
+  while (compiler_args[num_extra]) {
+    ++num_extra;
+  }
 
-  if (!c_aot_base_dir(base, sizeof(base), &result)) {
+  if (!c_aot_base_dir(&base, &result)) {
     goto end;
   }
-  if (!c_aot_private_dir(base, tmp_dir, sizeof(tmp_dir), &result)) {
+  if (!c_aot_private_dir(base, &tmp_dir, &result)) {
     goto end;
   }
   tmp_dir_made = true;
@@ -1393,8 +1753,12 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
       c_aot_sweep(base, reference);
     }
   }
-  snprintf(src_path, sizeof(src_path), "%s\\src.c", tmp_dir);
-  snprintf(lib_path, sizeof(lib_path), "%s\\lib.dll", tmp_dir);
+  src_path = c_aot_win_cat(tmp_dir, L"\\src.c", C_AOT_WEND);
+  lib_path = c_aot_win_cat(tmp_dir, L"\\lib.dll", C_AOT_WEND);
+  if (!src_path || !lib_path) {
+    c_aot_set_err(&result, "out of memory\n");
+    goto end;
+  }
 
   // the compiler's own temporary files (gcc's driver makes some even with
   // -pipe) go in the private directory, so they are removed with it even
@@ -1405,29 +1769,42 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     goto end;
   }
 
-  // command line: 9 fixed + extras
-  {
-    size_t num_extra = 0;
-    while (compiler_args[num_extra]) {
-      ++num_extra;
+  // the compiler and its args, from the code page of the *A file functions
+  wide_args = calloc(num_extra + 1, sizeof(*wide_args));
+  if (!wide_args) {
+    c_aot_set_err(&result, "out of memory\n");
+    goto end;
+  }
+  for (size_t i = 0; i < num_extra + 1; ++i) {
+    const char* arg = i == 0 ? c_compiler : compiler_args[i - 1];
+    wide_args[i] = c_aot_win_widen(arg);
+    if (!wide_args[i]) {
+      c_aot_set_err(&result, "converting \"%s\" to utf-16: %s\n", arg, C_AOT_ERRNO);
+      goto end;
     }
-    const char* fixed[] = {c_compiler, "-pipe", "-shared", "-O1", "-DC_AOT_EXPORT=__declspec(dllexport)", "-xc", "-o", lib_path, "-"};
+  }
+
+  // command line: 9 fixed + extras. the paths in it are as they are, never
+  // \\?\ prefixed: that is for this header's own file calls, and compilers
+  // may not take it
+  {
+    const wchar_t* fixed[] = {wide_args[0], L"-pipe", L"-shared", L"-O1", L"-DC_AOT_EXPORT=__declspec(dllexport)", L"-xc", L"-o", lib_path, L"-"};
     const size_t num_fixed = sizeof(fixed) / sizeof(fixed[0]);
     size_t capacity = 1;
     for (size_t i = 0; i < num_fixed + num_extra; ++i) {
-      capacity += 2 * strlen(i < num_fixed ? fixed[i] : compiler_args[i - num_fixed]) + 3;
+      capacity += 2 * wcslen(i < num_fixed ? fixed[i] : wide_args[i - num_fixed + 1]) + 3;
     }
-    command_line = malloc(capacity);
+    command_line = malloc(capacity * sizeof(wchar_t));
     if (!command_line) {
       c_aot_set_err(&result, "out of memory\n");
       goto end;
     }
-    char* out = command_line;
+    wchar_t* out = command_line;
     for (size_t i = 0; i < num_fixed + num_extra; ++i) {
-      if (i != 0) *out++ = ' ';
-      out = c_aot_win_append_arg(out, i < num_fixed ? fixed[i] : compiler_args[i - num_fixed]);
+      if (i != 0) *out++ = L' ';
+      out = c_aot_win_append_arg(out, i < num_fixed ? fixed[i] : wide_args[i - num_fixed + 1]);
     }
-    *out = '\0';
+    *out = L'\0';
     if ((size_t)(out - command_line) >= 32767) { // CreateProcess limit
       c_aot_set_err(&result, "compiler command line too long\n");
       goto end;
@@ -1443,8 +1820,8 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   // source -> a file in tmp_dir, which becomes the compiler's stdin. deleted
   // when its last handle closes (the compiler's too), so a crash doesn't
   // leave the source on disk until the sweep
-  src = CreateFileA(src_path, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, &inheritable, CREATE_NEW,
-                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+  src = c_aot_win_create_file(src_path, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, &inheritable, CREATE_NEW,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE);
   if (src == INVALID_HANDLE_VALUE) {
     c_aot_set_err(&result, "creating source file: %s\n", C_AOT_ERRNO);
     goto end;
@@ -1468,7 +1845,7 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     }
   }
 
-  nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (nul == INVALID_HANDLE_VALUE) {
     c_aot_set_err(&result, "opening NUL: %s\n", C_AOT_ERRNO);
     goto end;
@@ -1503,7 +1880,7 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
       goto end;
     }
 
-    STARTUPINFOEXA info;
+    STARTUPINFOEXW info;
     memset(&info, 0, sizeof(info));
     info.StartupInfo.cb = sizeof(info);
     info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -1513,9 +1890,8 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     info.lpAttributeList = attrs;
     // the program is searched in PATH (and the application / current directory
     // first: prefer an absolute path)
-    if (!CreateProcessA(NULL, command_line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env_block,
-                        NULL, &info.StartupInfo,
-                        &process)) {
+    if (!CreateProcessW(NULL, command_line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, env_block,
+                        NULL, &info.StartupInfo, &process)) {
       c_aot_set_err(&result, "starting compiler \"%s\": %s\n", c_compiler, C_AOT_ERRNO);
       goto end;
     }
@@ -1569,7 +1945,7 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   // loaded its directory holds only the library
   CloseHandle(src);
   src = INVALID_HANDLE_VALUE;
-  c_aot_empty_dir(tmp_dir, "lib.dll", 16);
+  c_aot_empty_dir(tmp_dir, L"lib.dll", 16);
 
   if (exit_code != 0) {
     c_aot_set_err(&result, "compiler \"%s\" exited with code %lu. stderr:\n%.*s%s", c_compiler, (unsigned long)exit_code, (int)stderr_size, stderr_buf,
@@ -1581,33 +1957,25 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     // delete-on-close, before loading: windows then deletes the dll once it
     // is unloaded and this handle closed, by destroy, and usually when the
     // process ends too (see c_aot_code_library.file)
-    HANDLE lib_file = CreateFileA(lib_path, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE,
-                                  NULL);
+    HANDLE lib_file = c_aot_win_create_file(lib_path, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                            FILE_FLAG_DELETE_ON_CLOSE);
     if (lib_file == INVALID_HANDLE_VALUE) {
       c_aot_set_err(&result, "opening library: %s\n", C_AOT_ERRNO);
       goto end;
     }
-    HMODULE handle = LoadLibraryA(lib_path); // in a fresh directory, so a unique path
+    HMODULE handle = c_aot_win_load_library(lib_path); // in a fresh directory, so a unique path
     if (!handle) {
       c_aot_set_err(&result, "LoadLibrary: %s\n", C_AOT_ERRNO);
       CloseHandle(lib_file);
       goto end;
     }
-    size_t dir_size = strlen(tmp_dir) + 1;
-    char* dir_copy = malloc(dir_size);
-    if (!dir_copy) {
-      FreeLibrary(handle);
-      CloseHandle(lib_file);
-      c_aot_set_err(&result, "out of memory\n");
-      goto end;
-    }
-    memcpy(dir_copy, tmp_dir, dir_size);
     result.type = C_AOT_COMPILE_OK;
     result.value.code.type = C_AOT_CODE_LIBRARY;
     result.value.code.value.library.handle = (void*)handle;
     // the directory and the file move to the result: a loaded dll can't be deleted
-    result.value.code.value.library.dir = dir_copy;
+    result.value.code.value.library.dir = tmp_dir;
     result.value.code.value.library.file = (void*)lib_file;
+    tmp_dir = NULL;
     tmp_dir_made = false;
   }
 
@@ -1631,10 +1999,18 @@ end:
   free(attrs);
   free(command_line);
   free(env_block);
+  if (wide_args) {
+    for (size_t i = 0; i < num_extra + 1; ++i) free(wide_args[i]);
+    free(wide_args);
+  }
   // after the wait, so the compiler can't still be writing into it
   if (tmp_dir_made) {
     c_aot_remove_private_dir(tmp_dir);
   }
+  free(tmp_dir);
+  free(src_path);
+  free(lib_path);
+  free(base);
   return result;
 }
 
@@ -1654,9 +2030,12 @@ static int c_aot_memfd(const char* name) {
 // the path it was opened with and hands back the library already loaded under
 // that name, so a name used before (an fd number reused while an earlier
 // library is still mapped, because dlclose doesn't always unload) can't be
-// used again: "./" components make a new name for the same file
-static void* c_aot_dlopen_fd(int fd, char* reason, size_t reason_size) {
+// used again: "./" components make a new name for the same file. NULL
+// (result set, with the loader's message) if it can't be loaded
+static void* c_aot_dlopen_fd(int fd, struct c_aot_compile_result* result) {
   for (int extra = 0; extra < 64; ++extra) {
+    // always fits: 14 for "/proc/self/fd/", at most 63 * 2 for "./", and at
+    // most 11 for the number
     char path[256];
     int n = snprintf(path, sizeof(path), "/proc/self/fd/");
     for (int i = 0; i < extra; ++i) {
@@ -1671,11 +2050,11 @@ static void* c_aot_dlopen_fd(int fd, char* reason, size_t reason_size) {
     void* handle = dlopen(path, RTLD_NOW);
     if (!handle) {
       const char* why = dlerror();
-      snprintf(reason, reason_size, "dlopen: %s", why ? why : "unknown error");
+      c_aot_set_err(result, "dlopen: %s\n", why ? why : "unknown error");
     }
     return handle;
   }
-  snprintf(reason, reason_size, "dlopen: no unused name for the library");
+  c_aot_set_err(result, "dlopen: no unused name for the library\n");
   return NULL;
 }
 #endif // C_AOT_MEMORY_FILES
@@ -1701,11 +2080,13 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
   posix_spawn_file_actions_t actions;
   bool actions_init = false;
   int rc;
-  char base[PATH_MAX];     // the per-user base directory, see "temporary directories"
-  char tmp_dir[PATH_MAX];  // the private directory (the compiler's TMPDIR), removed at the end
+  // all malloc'd, or NULL
+  char* root = NULL;     // where the base directory goes
+  char* base = NULL;     // the per-user base directory, see "temporary directories"
+  char* tmp_dir = NULL;  // the private directory (the compiler's TMPDIR), removed at the end
   bool tmp_dir_made = false;
-  char src_path[PATH_MAX]; // in tmp_dir (without memory files)
-  char lib_path[PATH_MAX]; // what the compiler is told to write to
+  char* src_path = NULL; // in tmp_dir (without memory files)
+  char* lib_path = NULL; // what the compiler is told to write to
 
   // linux, with memory_files: the source and the library are memory files, so
   // neither touches disk. the compiler writes the library to its stdout, a
@@ -1745,12 +2126,15 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     // compiler's TMPDIR, and gcc and clang write their object file there
     // anyway. so there is deliberately no route without one, even where only
     // the source and library would have been in memory
-    char root_buf[PATH_MAX];
-    const char* root = c_aot_temp_root(root_buf, sizeof(root_buf));
-    if (!c_aot_base_dir(root, base, sizeof(base), &result)) {
+    root = c_aot_temp_root();
+    if (!root) {
+      c_aot_set_err(&result, "out of memory\n");
       goto end;
     }
-    if (!c_aot_private_dir(base, tmp_dir, sizeof(tmp_dir), &result)) {
+    if (!c_aot_base_dir(root, &base, &result)) {
+      goto end;
+    }
+    if (!c_aot_private_dir(base, &tmp_dir, &result)) {
       goto end;
     }
     tmp_dir_made = true;
@@ -1761,10 +2145,13 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
       }
     }
     if (in_memory) {
-      snprintf(lib_path, sizeof(lib_path), "/dev/fd/1");
-    } else if (snprintf(src_path, sizeof(src_path), "%s/src.c", tmp_dir) >= (int)sizeof(src_path) ||
-               snprintf(lib_path, sizeof(lib_path), "%s/lib.so", tmp_dir) >= (int)sizeof(lib_path)) {
-      c_aot_set_err(&result, "temp directory path too long (%s)\n", tmp_dir);
+      lib_path = c_aot_copy("/dev/fd/1");
+    } else {
+      src_path = c_aot_cat(tmp_dir, "/src.c", C_AOT_END);
+      lib_path = c_aot_cat(tmp_dir, "/lib.so", C_AOT_END);
+    }
+    if (!lib_path || (!in_memory && !src_path)) {
+      c_aot_set_err(&result, "out of memory\n");
       goto end;
     }
   }
@@ -1943,10 +2330,8 @@ static struct c_aot_compile_result c_aot_compile_exec(const char* source, size_t
     void* handle;
 #ifdef C_AOT_MEMORY_FILES
     if (in_memory) {
-      char reason[256];
-      handle = c_aot_dlopen_fd(lib_fd, reason, sizeof(reason));
+      handle = c_aot_dlopen_fd(lib_fd, &result);
       if (!handle) {
-        c_aot_set_err(&result, "%s\n", reason);
         goto end;
       }
     } else
@@ -1987,6 +2372,11 @@ end:
   if (tmp_dir_made) {
     c_aot_remove_dir(tmp_dir);
   }
+  free(root);
+  free(base);
+  free(tmp_dir);
+  free(src_path);
+  free(lib_path);
   free(argv);
   free(envp);
   return result;
@@ -2007,7 +2397,6 @@ static void c_aot_tcc_unlock(void) { pthread_mutex_unlock(&c_aot_tcc_mutex); }
 #endif
 
 enum { C_AOT_TCC_OUTPUT_MEMORY = 1 };
-enum { C_AOT_EXE_PATH_MAX = 1024 };
 
 struct c_aot_tcc_errors {
   char text[C_AOT_STDERR_CAPACITY];
@@ -2031,7 +2420,9 @@ static void c_aot_tcc_on_error(void* opaque, const char* message) {
 static struct c_aot_compile_result c_aot_compile_tcc(const struct c_aot_compiler* compiler, const char* source, size_t source_size) {
   struct c_aot_compile_result result;
   c_aot_result_init(&result);
-  if (memchr(source, '\0', source_size)) {
+  // (source may be NULL when source_size is 0, and memchr and memcpy must not
+  // be given NULL, even for 0 bytes)
+  if (source_size > 0 && memchr(source, '\0', source_size)) {
     c_aot_set_err(&result, "source contains a NUL byte\n");
     return result;
   }
@@ -2040,7 +2431,9 @@ static struct c_aot_compile_result c_aot_compile_tcc(const struct c_aot_compiler
     c_aot_set_err(&result, "out of memory\n");
     return result;
   }
-  memcpy(text, source, source_size);
+  if (source_size > 0) {
+    memcpy(text, source, source_size);
+  }
   text[source_size] = '\0';
 
   const struct c_aot_tcc_api* tcc = &compiler->value.tcc.api;
@@ -2127,13 +2520,6 @@ static void c_aot_text_add(struct c_aot_text* text, const char* format, ...) {
   va_end(args_again);
 }
 
-static char* c_aot_copy(const char* s) {
-  size_t n = strlen(s) + 1;
-  char* copy = malloc(n);
-  if (copy) memcpy(copy, s, n);
-  return copy;
-}
-
 #ifdef _WIN32
 #define C_AOT_DIR_SEPARATORS "/\\:"
 #define C_AOT_PATH_LIST_SEPARATOR ';'
@@ -2145,9 +2531,27 @@ static char* c_aot_copy(const char* s) {
 // like a shell: a name with a directory separator is a path, not searched
 static bool c_aot_has_dir_separator(const char* s) { return strpbrk(s, C_AOT_DIR_SEPARATORS) != NULL; }
 
+#ifdef _WIN32
+// the attributes of path (a char string, in the code page of the *A file
+// functions; relative to the current directory), at any length.
+// INVALID_FILE_ATTRIBUTES if it can't be read
+static DWORD c_aot_win_attributes_of(const char* path) {
+  DWORD attributes = INVALID_FILE_ATTRIBUTES;
+  wchar_t* wide = c_aot_win_widen(path);
+  wchar_t* full = wide ? c_aot_win_full_path(wide) : NULL;
+  WIN32_FILE_ATTRIBUTE_DATA info;
+  if (full && c_aot_win_attributes(full, &info)) {
+    attributes = info.dwFileAttributes;
+  }
+  free(full);
+  free(wide);
+  return attributes;
+}
+#endif
+
 static bool c_aot_is_file(const char* path) {
 #ifdef _WIN32
-  DWORD attributes = GetFileAttributesA(path);
+  DWORD attributes = c_aot_win_attributes_of(path);
   return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 #else
   struct stat st;
@@ -2155,44 +2559,72 @@ static bool c_aot_is_file(const char* path) {
 #endif
 }
 
-// out = path made absolute (symlinks are kept: a compiler may go by the name
-// it was started under, like cc -> clang)
-static bool c_aot_make_absolute(const char* path, char* out, size_t out_size) {
+// path made absolute (symlinks are kept: a compiler may go by the name it was
+// started under, like cc -> clang). malloc'd; NULL if that can't be done (no
+// current directory; on windows, the result has a character the code page of
+// the *A file functions can't hold) or out of memory
+static char* c_aot_make_absolute(const char* path) {
 #ifdef _WIN32
-  DWORD n = GetFullPathNameA(path, (DWORD)out_size, out, NULL);
-  return n > 0 && n < out_size;
+  wchar_t* wide = c_aot_win_widen(path);
+  wchar_t* full = wide ? c_aot_win_full_path(wide) : NULL;
+  char* out = full ? c_aot_win_narrow(full, true) : NULL;
+  free(full);
+  free(wide);
+  return out;
 #else
   if (path[0] == '/') {
-    return snprintf(out, out_size, "%s", path) < (int)out_size;
+    return c_aot_copy(path);
   }
-  char cwd[PATH_MAX];
-  return getcwd(cwd, sizeof(cwd)) && snprintf(out, out_size, "%s/%s", cwd, path) < (int)out_size;
+  // getcwd into a buffer that grows until it fits
+  for (size_t size = 256; size <= ((size_t)-1) / 4; size *= 2) {
+    char* cwd = malloc(size);
+    if (!cwd) {
+      return NULL;
+    }
+    if (getcwd(cwd, size)) {
+      char* out = c_aot_cat(cwd, "/", path, C_AOT_END);
+      free(cwd);
+      return out;
+    }
+    free(cwd);
+    if (errno != ERANGE) {
+      return NULL;
+    }
+  }
+  return NULL;
 #endif
 }
 
-// out = the executable at path (windows: also path + ".exe"). NULL if found,
-// else why not
-static const char* c_aot_exe_at(const char* path, char* out, size_t out_size) {
-  char candidate[C_AOT_EXE_PATH_MAX];
+// *out = the executable at path (windows: also path + ".exe"), made absolute
+// (malloc'd). NULL if found, else why not
+static const char* c_aot_exe_at(const char* path, char** out) {
+  *out = NULL;
 #ifdef _WIN32
   // path.exe first: an extensionless file of the same name next to it (a shell
   // script, as git bash and msys have) can't be started by CreateProcess
-  if (snprintf(candidate, sizeof(candidate), "%s.exe", path) < (int)sizeof(candidate) && c_aot_is_file(candidate)) {
-    return c_aot_make_absolute(candidate, out, out_size) ? NULL : "path too long";
+  char* with_exe = c_aot_cat(path, ".exe", C_AOT_END);
+  if (!with_exe) {
+    return "out of memory";
   }
+  if (c_aot_is_file(with_exe)) {
+    *out = c_aot_make_absolute(with_exe);
+    free(with_exe);
+    return *out ? NULL : "can't make the path absolute";
+  }
+  free(with_exe);
 #endif
-  if (snprintf(candidate, sizeof(candidate), "%s", path) >= (int)sizeof(candidate)) {
-    return "path too long";
-  }
-  if (!c_aot_is_file(candidate)) {
+  if (!c_aot_is_file(path)) {
     return "no such executable file";
   }
-  return c_aot_make_absolute(candidate, out, out_size) ? NULL : "path too long";
+  *out = c_aot_make_absolute(path);
+  return *out ? NULL : "can't make the path absolute";
 }
 
-// out = the first executable called name in PATH. empty PATH entries (the
-// current directory, in a shell) are skipped on purpose. NULL if found, else why not
-static const char* c_aot_exe_in_path(const char* name, char* out, size_t out_size) {
+// *out = the first executable called name in PATH (malloc'd). empty PATH
+// entries (the current directory, in a shell) are skipped on purpose. NULL if
+// found, else why not
+static const char* c_aot_exe_in_path(const char* name, char** out) {
+  *out = NULL;
   const char* path = c_aot_getenv("PATH");
   if (!path) {
     return "PATH is not set";
@@ -2210,31 +2642,49 @@ static const char* c_aot_exe_in_path(const char* name, char* out, size_t out_siz
       entry_len -= 2;
     }
 #endif
-    char candidate[C_AOT_EXE_PATH_MAX];
-    if (entry_len && snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)entry_len, entry, name) < (int)sizeof(candidate) &&
-        c_aot_exe_at(candidate, out, out_size) == NULL) {
-      return NULL;
+    if (entry_len) {
+      char* entry_copy = c_aot_copy_n(entry, entry_len);
+      char* candidate = entry_copy ? c_aot_cat(entry_copy, "/", name, C_AOT_END) : NULL;
+      free(entry_copy);
+      if (!candidate) {
+        return "out of memory";
+      }
+      const char* why = c_aot_exe_at(candidate, out);
+      free(candidate);
+      if (!why) {
+        return NULL;
+      }
     }
     dir = end ? end + 1 : dir + len;
   }
   return "not found in PATH";
 }
 
-static const char* c_aot_exe_from_value(const char* value, char* out, size_t out_size) {
-  return c_aot_has_dir_separator(value) ? c_aot_exe_at(value, out, out_size) : c_aot_exe_in_path(value, out, out_size);
+static const char* c_aot_exe_from_value(const char* value, char** out) {
+  return c_aot_has_dir_separator(value) ? c_aot_exe_at(value, out) : c_aot_exe_in_path(value, out);
 }
 
-static void* c_aot_load_library(const char* name, char* reason, size_t reason_size) {
+// loads the library name. NULL (and why added to report) if it can't
+static void* c_aot_load_library(const char* name, struct c_aot_text* report) {
 #ifdef _WIN32
   char c_aot_errbuf[C_AOT_ERRBUF_SIZE];
-  void* handle = (void*)LoadLibraryA(name);
-  if (!handle) snprintf(reason, reason_size, "LoadLibrary: %s", C_AOT_ERRNO);
+  // a relative path or a bare name goes to the loader as it is (it searches
+  // for it); an absolute one may be long (see c_aot_win_long)
+  void* handle = NULL;
+  wchar_t* wide = c_aot_win_widen(name);
+  wchar_t* full = wide && c_aot_win_is_absolute(wide) ? c_aot_win_full_path(wide) : NULL;
+  if (wide) {
+    handle = (void*)c_aot_win_load_library(full ? full : wide);
+  }
+  if (!handle) c_aot_text_add(report, "LoadLibrary: %s", C_AOT_ERRNO);
+  free(full);
+  free(wide);
   return handle;
 #else
   void* handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
   if (!handle) {
     const char* why = dlerror();
-    snprintf(reason, reason_size, "dlopen: %s", why ? why : "unknown error");
+    c_aot_text_add(report, "dlopen: %s", why ? why : "unknown error");
   }
   return handle;
 #endif
@@ -2339,7 +2789,7 @@ static void c_aot_free_args(char** args) {
 // true if path is a regular file (c_aot_is_file also wants it executable)
 static bool c_aot_file_exists(const char* path) {
 #ifdef _WIN32
-  DWORD attributes = GetFileAttributesA(path);
+  DWORD attributes = c_aot_win_attributes_of(path);
   return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 #else
   struct stat st;
@@ -2348,9 +2798,12 @@ static bool c_aot_file_exists(const char* path) {
 }
 
 // the directory of the libtcc at library_path, if tcc's support files are in
-// it (libtcc1.a, or lib/libtcc1.a as on windows): malloc'd. else NULL (also
-// for a bare name, whose directory isn't known): tcc then uses its own
-// built-in location, which is right for an installed tcc
+// it (libtcc1.a, or lib/libtcc1.a as on windows), made absolute: malloc'd.
+// absolute because tcc is given it on every compile, and a relative one would
+// then mean something else once the current directory changes (it is kept as
+// given only if it can't be made absolute). else NULL (also for a bare name,
+// whose directory isn't known): tcc then uses its own built-in location,
+// which is right for an installed tcc
 static char* c_aot_tcc_neighbors(const char* library_path) {
   if (!c_aot_has_dir_separator(library_path)) {
     return NULL;
@@ -2362,19 +2815,27 @@ static char* c_aot_tcc_neighbors(const char* library_path) {
   // directory), or a drive prefix "C:" itself
   bool drive_root = dir_len == 3 && library_path[1] == ':';
   if (dir_len > 1 && library_path[dir_len - 1] != ':' && !drive_root) --dir_len;
-  char probe[C_AOT_EXE_PATH_MAX];
-  static const char* const names[] = {"%.*s/libtcc1.a", "%.*s/lib/libtcc1.a"};
-  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-    if (snprintf(probe, sizeof(probe), names[i], (int)dir_len, library_path) < (int)sizeof(probe) && c_aot_file_exists(probe)) {
-      char* dir = malloc(dir_len + 1);
-      if (dir) {
-        memcpy(dir, library_path, dir_len);
-        dir[dir_len] = '\0';
-      }
-      return dir;
-    }
+  char* dir = c_aot_copy_n(library_path, dir_len);
+  if (!dir) {
+    return NULL;
   }
-  return NULL;
+  static const char* const names[] = {"/libtcc1.a", "/lib/libtcc1.a"};
+  bool found = false;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && !found; ++i) {
+    char* probe = c_aot_cat(dir, names[i], C_AOT_END);
+    found = probe && c_aot_file_exists(probe);
+    free(probe);
+  }
+  if (!found) {
+    free(dir);
+    return NULL;
+  }
+  char* absolute = c_aot_make_absolute(dir);
+  if (!absolute) {
+    return dir;
+  }
+  free(dir);
+  return absolute;
 }
 
 // runs the test program (test_source, or the built-in one if NULL) with
@@ -2540,10 +3001,8 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve(const struct c_
     c_aot_text_add(&report, "\n  %lu. %s \"%s\": ", (unsigned long)(i + 1), kind, named);
 
     if (c->type == C_AOT_CANDIDATE_TCC_LIBRARY) {
-      char reason[512];
-      void* library = c_aot_load_library(named, reason, sizeof(reason));
+      void* library = c_aot_load_library(named, &report);
       if (!library) {
-        c_aot_text_add(&report, "%s", reason);
         continue;
       }
       struct c_aot_compiler attempt;
@@ -2572,7 +3031,7 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve(const struct c_
 
     // an executable: named directly, or by an environment variable
     const char* value = named;
-    char exe[C_AOT_EXE_PATH_MAX];
+    char* exe = NULL; // malloc'd, once found
     const char* why = NULL;
     if (c->type == C_AOT_CANDIDATE_ENV) {
       value = c_aot_getenv(named);
@@ -2582,7 +3041,7 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve(const struct c_
       }
       c_aot_text_add(&report, "set to \"%s\": ", value);
     }
-    why = c_aot_exe_from_value(value, exe, sizeof(exe));
+    why = c_aot_exe_from_value(value, &exe);
     if (why) {
       c_aot_text_add(&report, "%s", why);
       if (strpbrk(value, " \t")) {
@@ -2593,7 +3052,7 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve(const struct c_
     struct c_aot_compiler attempt;
     memset(&attempt, 0, sizeof(attempt));
     attempt.type = C_AOT_COMPILER_EXECUTABLE;
-    attempt.value.executable.path = c_aot_copy(exe);
+    attempt.value.executable.path = exe;
     attempt.candidate = i;
     if (!attempt.value.executable.path || !c_aot_copy_args(args, &attempt.value.executable.args)) {
       c_aot_text_add(&report, "out of memory");
@@ -2719,7 +3178,7 @@ static inline struct c_aot_resolve_result c_aot_compiler_resolve_memory_first(co
 //   don't use this to keep c code secret from whoever runs it.
 // - SIGCHLD must not be ignored / children not reaped elsewhere (waitpid would
 //   fail with ECHILD).
-static struct c_aot_compile_result c_aot_compile(const struct c_aot_compiler* compiler, const char* source, size_t source_size) {
+static inline struct c_aot_compile_result c_aot_compile(const struct c_aot_compiler* compiler, const char* source, size_t source_size) {
   switch (compiler->type) {
   case C_AOT_COMPILER_EXECUTABLE:
     return c_aot_compile_exec(source, source_size, compiler->value.executable.path, (const char* const*)compiler->value.executable.args,
